@@ -40,6 +40,8 @@ class TapError(RuntimeError):
 
 
 def questions(req: dict[str, Any]) -> dict[str, Any]:
+    if not (Path(req["repo_root"]) / "go.mod").is_file():  # the formula comes from go-build, which needs go.mod
+        return {"protocol": 1, "applies": False, "reason": "no go.mod at the repo root", "questions": []}
     if github_slug(req.get("remote_url")) is None:
         return {"protocol": 1, "applies": False, "reason": "the remote is not on github.com (the formula points at its releases)", "questions": []}
     return {"protocol": 1, "dry_run": "safe", "questions": []}
