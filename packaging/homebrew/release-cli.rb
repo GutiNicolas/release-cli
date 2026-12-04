@@ -6,7 +6,7 @@ class ReleaseCli < Formula
 
   desc "Cut release candidates and final versions for Maven, Gradle, sbt and Go projects"
   homepage "https://github.com/GutiNicolas/release-cli"
-  url "https://github.com/GutiNicolas/release-cli/archive/refs/tags/v0.4.0.tar.gz"
+  url "https://github.com/GutiNicolas/release-cli/archive/refs/tags/v0.5.0.tar.gz"
   sha256 "SHA256_OF_THE_TAG_TARBALL"
   license "GPL-3.0-only"
   head "https://github.com/GutiNicolas/release-cli.git", branch: "main"
