@@ -786,6 +786,48 @@ def jira_after_deploy(conns: list[Connector]) -> str | None:
     return None
 
 
+def _shown(value: Any) -> str:
+    if isinstance(value, bool):
+        return "yes" if value else "no"
+    if isinstance(value, list):
+        return ", ".join(str(v) for v in value) or "none"
+    return str(value)
+
+
+def confirm_final(
+    context: dict[str, Any],
+    ready: dict[str, tuple[dict[str, Any], dict[str, Any], float, str | None]],
+    labels: dict[str, dict[str, str]],
+    *,
+    defaults: bool,
+    dry_run: bool,
+    ask: prompts.Ask,
+    log: Callable[[str], None],
+) -> bool:
+    """On a final, show every answer and run only on an explicit `y`: Enter says no.
+
+    A final's connectors offer production defaults (a deploy's environment, for one), and Enter out of
+    an RC habit would take them. RCs, dry runs and `--defaults` are not asked.
+    """
+    if context.get("mode") != "fv" or dry_run or defaults or not ready:
+        return True
+    version = context["release_version"]
+    log(f"REVIEW final {version}: nothing has run yet")
+    for name, (_request, answers, _timeout, _job) in ready.items():
+        log(f"  {name}")
+        for qid, value in answers.items():
+            log(f"    {labels.get(name, {}).get(qid, qid)}: {_shown(value)}")
+        if not answers:
+            log("    (no questions)")
+    try:
+        return prompts.ask_bool(f"Run these connectors for final {version}?", False, ask=ask)
+    except EOFError as exc:
+        raise MissingAnswer(
+            f"no confirmation for final {version} (stdin closed) and nothing ran; "
+            f"run from a terminal, or with --defaults to take every default: release connectors run {tag_of(context)}"
+        ) from exc
+
+
 def run_chain(
     context: dict[str, Any],
     conns: list[Connector],
@@ -823,6 +865,7 @@ def run_chain(
     all_ok = True
     ask_further = True
     dry_safe: set[str] = set()
+    labels: dict[str, dict[str, str]] = {}  # name -> question id -> prompt, for the final's review
     out_dir: Path | None = None
 
     def record(conn: Connector, outcome: Outcome, resume_job: str | None, *, publish: bool = True) -> bool:
@@ -856,55 +899,69 @@ def run_chain(
             raise ChainInterrupted(conn.name)
         return outcome.status != "ok" and conn.break_on_error
 
-    for conn in conns:
-        if not conn.enabled or not ask_further:
-            continue
-        previous = saved.get(conn.name) or {}
-        resume_job = previous.get("job_id") if previous.get("status") == "interrupted" and not dry_run else None
-        project_values = dict(project.get(conn.name, {}))
-        request = {
-            **context,
-            "protocol": PROTOCOL,
-            "connector": conn.name,
-            "dry_run": dry_run,
-            "prior": prior,
-            "config": dict(conn.config),
-            "resume_job_id": resume_job,
-            "out_dir": None,
-        }
-        log(f"CONNECTOR {conn.name}" + (f" (resuming job {resume_job})" if resume_job else ""))
-        try:
-            qs = ask_questions(conn, {**request, "action": "questions"})
-            if qs.blocked and dry_run:
-                log(f"  (dry-run: {conn.name} would be blocked: {qs.reason or 'prerequisite not met'})")
+    def ask_all() -> None:
+        nonlocal ask_further, all_ok
+        ready.clear()
+        early.clear()
+        dry_safe.clear()
+        labels.clear()
+        ask_further, all_ok = True, True
+        for conn in conns:
+            if not conn.enabled or not ask_further:
                 continue
-            if qs.blocked:
-                raise ConnectorError(f"blocked: {qs.reason or 'a prerequisite failed (the connector gave no reason)'}")
-            if not qs.applies:
-                why = f": {qs.reason}" if qs.reason else " (the connector gave no reason)"
-                log(f"skipping {conn.name}: does not apply to this project{why}")
-                continue
-            if dry_run and not qs.dry_run_safe:
-                for q in qs.items:
-                    log(f"  ? {describe(q)}")
-                log(f"  (dry-run: {conn.name} run not called)")
-                continue
-            if dry_run:
-                dry_safe.add(conn.name)
-            answers = collect_answers(
-                conn, qs.items, cwd=cwd, project_values=project_values, defaults=defaults, ask=ask, persist=not dry_run
-            )
-        except ConnectorError as exc:
-            outcome = Outcome(status="failed", error=str(exc))
-            early[conn.name] = outcome
-            if record(conn, outcome, resume_job, publish=False):
-                ask_further = False
+            previous = saved.get(conn.name) or {}
+            resume_job = previous.get("job_id") if previous.get("status") == "interrupted" and not dry_run else None
+            project_values = dict(project.get(conn.name, {}))
+            request = {
+                **context,
+                "protocol": PROTOCOL,
+                "connector": conn.name,
+                "dry_run": dry_run,
+                "prior": prior,
+                "config": dict(conn.config),
+                "resume_job_id": resume_job,
+                "out_dir": None,
+            }
+            log(f"CONNECTOR {conn.name}" + (f" (resuming job {resume_job})" if resume_job else ""))
+            try:
+                qs = ask_questions(conn, {**request, "action": "questions"})
+                if qs.blocked and dry_run:
+                    log(f"  (dry-run: {conn.name} would be blocked: {qs.reason or 'prerequisite not met'})")
+                    continue
+                if qs.blocked:
+                    raise ConnectorError(f"blocked: {qs.reason or 'a prerequisite failed (the connector gave no reason)'}")
+                if not qs.applies:
+                    why = f": {qs.reason}" if qs.reason else " (the connector gave no reason)"
+                    log(f"skipping {conn.name}: does not apply to this project{why}")
+                    continue
+                if dry_run and not qs.dry_run_safe:
+                    for q in qs.items:
+                        log(f"  ? {describe(q)}")
+                    log(f"  (dry-run: {conn.name} run not called)")
+                    continue
                 if dry_run:
-                    log(f"  break_on_error: chain stopped after {conn.name}")
-            continue
-        timeout = conn.timeout_seconds or qs.timeout_seconds or DEFAULT_RUN_TIMEOUT
-        request["config"] = {**conn.config, **project_values}
-        ready[conn.name] = (request, answers, timeout, resume_job)
+                    dry_safe.add(conn.name)
+                answers = collect_answers(
+                    conn, qs.items, cwd=cwd, project_values=project_values, defaults=defaults, ask=ask, persist=not dry_run
+                )
+            except ConnectorError as exc:
+                outcome = Outcome(status="failed", error=str(exc))
+                early[conn.name] = outcome
+                if record(conn, outcome, resume_job, publish=False):
+                    ask_further = False
+                    if dry_run:
+                        log(f"  break_on_error: chain stopped after {conn.name}")
+                continue
+            project[conn.name] = project_values  # answers saved for the project are not asked again on a re-ask
+            timeout = conn.timeout_seconds or qs.timeout_seconds or DEFAULT_RUN_TIMEOUT
+            request["config"] = {**conn.config, **project_values}
+            labels[conn.name] = {q.id: q.prompt for q in qs.items}
+            ready[conn.name] = (request, answers, timeout, resume_job)
+
+    ask_all()
+    while not confirm_final(context, ready, labels, defaults=defaults, dry_run=dry_run, ask=ask, log=log):
+        log("asking again (Ctrl-C stops; the tags stay pushed). Values saved for this project are not asked again; change them with `release edit`")
+        ask_all()
 
     if dry_run and ready:
         # a stale folder from an earlier dry run would show artifacts this run did not build
