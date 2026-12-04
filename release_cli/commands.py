@@ -495,10 +495,21 @@ def connectors_run(tag: str, *, start: str | None, only: str | None, defaults: b
     try:
         ok = post_push(cwd, cfg, version, gitops.tag_commit(tag), defaults=defaults, dry_run=dry_run, start=start, only=only)
     except (cx.ChainInterrupted, KeyboardInterrupt):
-        info(f"interrupted. the tag stays. see: release connectors status {primary}")
+        info(f"interrupted. the tag stays. {interrupted_hint(cwd, primary)}")
         raise SystemExit(130) from None
     if not ok:
         fail(f"a connector did not finish for {primary}; the tag stays. see: release connectors status {primary}")
+
+
+def interrupted_hint(cwd: Path, tag: str) -> str:
+    """After Ctrl-C: the status when a connector has a saved run, else the command that runs them all."""
+    try:
+        state = cx.load_state(cx.repo_name(gitops.remote_url(), cwd), tag)
+    except (cx.ConnectorError, gitops.GitError):
+        state = None
+    if state and state.get("connectors"):
+        return f"see: release connectors status {tag}"
+    return f"no connector ran yet; run them: release connectors run {tag}"
 
 
 def connectors_status(tag: str) -> None:
