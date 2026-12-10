@@ -121,6 +121,8 @@ rc_dist_tag = "next"                   # RCs go under this tag, finals under "la
 # registry = "https://registry.npmjs.org/"
 ```
 
+It skips projects that set no `package_dir`, so it can stay enabled on a machine that also releases projects without an npm package.
+
 Release candidates (`0.1.0-rc0`) are published under `next`, so `npm install` keeps resolving the last final; finals under `latest`. Authentication: set the token once with `release secret set npm-token` (it is written to a temporary `.npmrc` for the one command and never logged), or leave it unset to use your own `npm login`. If you name a `token_secret` that is not set, the connector fails with the `release secret set <name>` command to run. If the version is already on the registry (a resumed run), the connector succeeds with `published: false` and uploads nothing.
 
 `release --dry-run` runs it too: it packs the tarball into the dry-run folder and runs `npm publish --dry-run`, so nothing reaches the registry.
