@@ -230,7 +230,14 @@ def test_bad_config_fails_before_running_npm(repo: Path, tmp_path: Path, fake_np
 
 
 def test_questions_declare_dry_run_safe() -> None:
-    assert parse_questions(npm_publish.questions({})).dry_run_safe is True
+    assert parse_questions(npm_publish.questions({"config": {"package_dir": PKG_DIR}})).dry_run_safe is True
+
+
+def test_project_without_package_dir_is_skipped_not_failed() -> None:
+    # npm-publish is installed per machine: a Maven or Go project with no npm package must not fail its release
+    qs = parse_questions(npm_publish.questions({"config": {"registry": "https://npm.example.test/"}}))
+    assert qs.applies is False
+    assert "package_dir" in (qs.reason or "")
 
 
 def test_cli_entry_point_speaks_protocol_1(repo: Path, tmp_path: Path, fake_npm: Path) -> None:
