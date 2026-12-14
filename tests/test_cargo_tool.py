@@ -152,3 +152,49 @@ def test_a_version_that_is_not_x_y_z_with_optional_rc_is_refused(cargo_repo: Pat
     toml.write_text(toml.read_text(encoding="utf-8").replace("0.1.0-rc0", bad), encoding="utf-8")
     with pytest.raises(AdapterError, match=f"Cargo.toml.*{bad}"):
         adapters.get("cargo").read(cargo_repo, cfg)
+
+
+def _tree(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, files: dict[str, str], late: dict[str, str] | None = None):
+    """A committed repo holding `files` (path -> text) and its config; `late` files are written after `--init`, which refuses them."""
+    work = _repo(tmp_path, monkeypatch, None)
+    for name, text in files.items():
+        (work / name).parent.mkdir(parents=True, exist_ok=True)
+        (work / name).write_text(text, encoding="utf-8")
+    _commit_and_push(work, tmp_path / "acme.git")
+    monkeypatch.chdir(work)
+    cfg = _config(work)
+    for name, text in (late or {}).items():
+        (work / name).parent.mkdir(parents=True, exist_ok=True)
+        (work / name).write_text(text, encoding="utf-8")
+    return work, cfg
+
+
+def _crate(name: str, deps: str = "") -> str:
+    return f'[package]\nname = "{name}"\nversion.workspace = true\nedition = "2021"\n{deps}'
+
+
+def _lock(*blocks: str) -> str:
+    return "version = 3\n\n" + "\n".join(f'[[package]]\nname = "{n}"\nversion = "0.1.0"\n{extra}' for n, extra in blocks)
+
+
+WS = '[workspace]\nmembers = ["crates/app", "crates/core"]\n\n[workspace.package]\nversion = "0.1.0"\n{extra}'
+
+
+def test_lock_dependency_strings_with_a_name_and_version_follow_the_bump_only_for_workspace_crates(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    lock = (
+        "version = 3\n\n"
+        '[[package]]\nname = "app"\nversion = "0.1.0"\ndependencies = [\n "core-lib 0.1.0",\n "core-lib 0.1.0 (registry+https://example.test/index)",\n "other 0.1.0",\n]\n\n'
+        '[[package]]\nname = "core-lib"\nversion = "0.1.0"\n\n'
+        '[[package]]\nname = "core-lib"\nversion = "0.1.0"\nsource = "registry+https://example.test/index"\n'
+    )
+    work, cfg = _tree(
+        tmp_path,
+        monkeypatch,
+        {"Cargo.toml": WS.format(extra=""), "crates/app/Cargo.toml": _crate("app"), "crates/core/Cargo.toml": _crate("core-lib"), "Cargo.lock": lock},
+    )
+    adapters.get("cargo").write(work, cfg, "0.2.0-rc0")
+    text = (work / "Cargo.lock").read_text(encoding="utf-8")
+    assert ' "core-lib 0.2.0-rc0",\n "core-lib 0.1.0 (registry+https://example.test/index)",\n "other 0.1.0",\n' in text
+    assert text.count('version = "0.1.0"\nsource') == 1

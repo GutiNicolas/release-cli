@@ -114,8 +114,12 @@ def _edit_version(text: str, table: str, version: str, label: str) -> str:
     return "".join(lines)
 
 
-def _edit_lock(text: str, names: set[str], version: str) -> str:
-    """Set `version` on the `[[package]]` blocks named in `names` that have no `source` (path packages)."""
+def _edit_lock(text: str, names: set[str], old: str, version: str) -> str:
+    """Set `version` on the `[[package]]` blocks named in `names` that have no `source` (path packages).
+
+    Dependents also name an ambiguous package as `"<name> <old>"` (no source suffix for a path package); those
+    strings follow the bump. A registry package of the same name carries its source suffix, so it never matches.
+    """
     lines = text.splitlines(keepends=True)
     start = None
     blocks: list[tuple[int, int]] = []
@@ -124,6 +128,10 @@ def _edit_lock(text: str, names: set[str], version: str) -> str:
             if start is not None:
                 blocks.append((start, i))
             start = i if line.strip() == "[[package]]" else None
+    for lo, hi in blocks:
+        for i in range(lo, hi):
+            for name in names:
+                lines[i] = lines[i].replace(f'"{name} {old}"', f'"{name} {version}"')
     for lo, hi in blocks:
         body = lines[lo:hi]
         name = next((m.group(1) for line in body if (m := _NAME_LINE.match(line))), None)
@@ -187,12 +195,12 @@ class CargoAdapter:
         if not _VERSION.fullmatch(version):
             raise AdapterError(f"refusing to write {version!r} to {cfg.version_file}")
         manifest = cwd / cfg.version_file
-        _, followers = _read_version(manifest.parent, manifest)
+        current, followers = _read_version(manifest.parent, manifest)
         data = _load(manifest)
         table = "workspace.package" if ((data.get("workspace") or {}).get("package") or {}).get("version") is not None else "package"
         text = _edit_version(_read_text(manifest), table, version, manifest.name)
         lock = manifest.parent / LOCK_NAME
-        lock_text = _edit_lock(_read_text(lock), set(followers), version) if _tracked(lock) else None
+        lock_text = _edit_lock(_read_text(lock), set(followers), current, version) if _tracked(lock) else None
         # Everything is computed before the first write, so a failure leaves both files alone.
         manifest.write_text(text, encoding="utf-8", newline="")
         changed = [manifest]
