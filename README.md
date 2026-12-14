@@ -295,6 +295,7 @@ release hook add --when before --cmd "mvn test"
 release hook add --when after --cmd "mvn deploy" --default n
 release hook add --when before --url https://example.com/check.sh   # downloaded once, runs as shell
 release edit                                                        # add, remove, reorder, enable, default
+release edit config set jira qa_statuses '["In Review", "In Test"]'  # a quoted JSON array is saved as a list
 ```
 
 `--defaults` takes each hook's default and never assumes yes: a hook whose default is `n` stays skipped. `--skip-hooks` skips every hook (not connectors).

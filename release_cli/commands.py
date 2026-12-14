@@ -14,8 +14,9 @@ import sys
 import urllib.request
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
-from release_cli import adapters, cursor_review, doctor, github_release, gitops, hotfix, prompts, update
+from release_cli import adapters, cursor_review, doctor, github_release, gitops, hotfix, jira_connector, prompts, update
 from release_cli import connectors as cx
 from release_cli import secrets as secret_store
 from release_cli.adapters.base import AdapterError
@@ -329,6 +330,50 @@ def register(
     return added
 
 
+def _jira_url_error(raw: str) -> str | None:
+    """The rule `jira_connector.client` applies, checked at the prompt instead of at the first release."""
+    try:
+        url = urlparse(raw)
+        host = url.hostname
+    except ValueError:
+        host = None
+    if host and (url.scheme == "https" or (url.scheme == "http" and host in jira_connector.LOCAL_HOSTS)):
+        return None
+    return "enter an https:// URL (http only on localhost)"
+
+
+JIRA_SETTINGS = (
+    ("base_url", "Jira site URL (e.g. https://your-site.atlassian.net)", _jira_url_error),
+    ("email", "Email of your Jira account", lambda _v: None),
+)
+
+
+def _setup_jira(*, defaults: bool, ask: prompts.Ask) -> None:
+    """Ask for what `[jira]` in release.toml lacks. The token is never asked here: only the command that stores it."""
+    data = cx.load_release_toml()
+    table = data.get("jira", {})
+    if not isinstance(table, dict):
+        raise ConfigError(f"{cx.release_toml_path()}: [jira] must be a table")
+    missing = [s for s in JIRA_SETTINGS if not str(table.get(s[0]) or "").strip()]
+    try:
+        while missing and not defaults:
+            key, question, validate = missing[0]
+            data.setdefault("jira", {})[key] = prompts.ask_text(question, ask=ask, validate=validate)
+            cx.save_release_toml(data)  # each answer is kept, also when stdin closes before the next one
+            info(f"jira.{key} saved in {cx.release_toml_path()}")
+            missing.pop(0)
+    except EOFError:
+        pass
+    if missing:
+        warn(f"jira: {' and '.join(s[0] for s in missing)} not set; add under [jira] in {cx.release_toml_path()}")
+    try:
+        token = secret_store.get(jira_connector.TOKEN_SECRET)
+    except secret_store.SecretError:
+        token = None
+    if not token:
+        info(f"jira: store the API token with: release secret set {jira_connector.TOKEN_SECRET}")
+
+
 def connector_add(target: str, *, defaults: bool, ask: prompts.Ask = input) -> None:
     g = cx.load_global()
     if target in cx.BUILTINS:
@@ -341,6 +386,8 @@ def connector_add(target: str, *, defaults: bool, ask: prompts.Ask = input) -> N
         register(g, [target], base, break_default=target == "jira", defaults=defaults, ask=ask, position=position)
         cx.save_global(g)
         info(f"{target}: built in, order {g['order'].index(target) + 1}")
+        if target == "jira":
+            _setup_jira(defaults=defaults, ask=ask)
         return
     url, ref = split_target(target)
     sha = resolve_sha(url, ref)
@@ -709,7 +756,7 @@ def hook_add(cwd: Path, *, when: str, cmd: str | None, url: str | None, default:
 # ---------- edit ----------
 
 EDIT_HELP = """\
-commands (values: y/n for flags, anything else as text):
+commands (values: y/n for flags, '["A", "B"]' in quotes for a list, anything else as text):
   show
   hook add before|after <cmd...>        hook rm <n>        hook move <n> <to>
   hook set <n> when|cmd|enabled|default <value>
@@ -733,7 +780,23 @@ def _flag(value: str) -> bool:
 
 
 def _scalar(value: str) -> Any:
+    """true/false become bools and a JSON array of strings a list; anything else is kept as typed."""
+    try:
+        parsed = json.loads(value)
+    except ValueError:
+        parsed = None
+    if isinstance(parsed, list) and all(isinstance(v, str) for v in parsed):
+        return parsed
     return {"true": True, "false": False}.get(value.lower(), value)
+
+
+def _refuse_list(name: str, key: str, value: Any) -> None:
+    """Keys release-cli itself reads as one value."""
+    if not isinstance(value, list):
+        return
+    registry = any(k.table == name and k.name == key for k in update.REGISTRY)
+    if key == "timeout_seconds" or registry or key in cx.BUILTIN_CONFIG.get(name, {}):
+        raise ConfigError(f"{name}.{key} takes one value, not a list")
 
 
 def show(cwd: Path) -> None:
@@ -797,7 +860,9 @@ def edit_command(cwd: Path, words: list[str], *, ask: prompts.Ask = input) -> No
     elif head == ["connector", "set"] and len(words) == 5 and words[3] in ("enabled", "break_on_error"):
         _set_connector_flag(cwd, words[2], words[3], _flag(words[4]), project=project)
     elif head == ["config", "set"] and len(words) >= 5:
-        set_connector_value(cwd, words[2], words[3], _scalar(" ".join(words[4:])), name=TEAM_NAME if team else LOCAL_NAME)
+        value = _scalar(" ".join(words[4:]))
+        _refuse_list(words[2], words[3], value)
+        set_connector_value(cwd, words[2], words[3], value, name=TEAM_NAME if team else LOCAL_NAME)
         info(f"{words[2]}.{words[3]} saved in {TEAM_NAME if team else LOCAL_NAME}")
     elif head == ["config", "unset"] and len(words) == 4:
         update_file(cwd, TEAM_NAME if team else LOCAL_NAME, lambda d: d.get("connectors", {}).get(words[2], {}).pop(words[3], None))
@@ -863,6 +928,7 @@ def _set_connector_flag(cwd: Path, name: str, key: str, value: bool, *, project:
 
 
 def _global_set(name: str, key: str, value: Any) -> None:
+    _refuse_list(name, key, value)
     if name == "cursor-review" and key == "surface" and value not in cursor_review.SURFACES:
         raise ConfigError(f"surface must be {' or '.join(cursor_review.SURFACES)}, got {value!r}")
     if name == "cursor-review" and key == "open_folder" and str(value).strip() and not Path(str(value)).expanduser().is_dir():
