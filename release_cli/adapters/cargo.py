@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import glob
 import re
 import tomllib
 from pathlib import Path
@@ -38,6 +39,11 @@ def _dep_tables(data: dict[str, Any]) -> list[dict[str, Any]]:
     return [table for holder in holders for kind in _DEP_TABLES if isinstance(table := holder.get(kind), dict)]
 
 
+def _expand(root: Path, pattern: str) -> list[Path]:
+    """The paths a workspace pattern matches. Not `Path.glob`: it raises on `"."`, the root listing itself."""
+    return sorted(root / found for found in glob.glob(pattern, root_dir=root))
+
+
 def _members(root: Path, data: dict[str, Any]) -> list[Path]:
     """Manifest paths of the workspace members, root package first.
 
@@ -50,7 +56,7 @@ def _members(root: Path, data: dict[str, Any]) -> list[Path]:
     if not isinstance(ws, dict):
         return out
     root_dir = root.resolve()
-    excluded = {p.resolve() for pattern in ws.get("exclude") or [] for p in root.glob(pattern)}
+    excluded = {p.resolve() for pattern in ws.get("exclude") or [] for p in _expand(root, pattern)}
 
     def allowed(directory: Path) -> bool:
         return not any(directory == e or e in directory.parents for e in excluded)
@@ -58,7 +64,7 @@ def _members(root: Path, data: dict[str, Any]) -> list[Path]:
     seen = {m.resolve() for m in out}
     queue = [m for m in out]
     for pattern in ws.get("members") or []:
-        for found in sorted(root.glob(pattern)):
+        for found in _expand(root, pattern):
             manifest = found / DEFAULT_VERSION_FILE
             if manifest.is_file() and allowed(found.resolve()) and manifest.resolve() not in seen:
                 seen.add(manifest.resolve())

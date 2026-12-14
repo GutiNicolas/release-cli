@@ -279,3 +279,11 @@ def test_cargo_still_resolves_the_lock_when_a_helper_outside_the_members_list_fo
     adapters.get("cargo").write(work, cfg, "0.3.0-rc1")
     done = subprocess.run(["cargo", "metadata", "--locked", "--offline", "--format-version", "1"], cwd=work, capture_output=True, text=True)
     assert done.returncode == 0, done.stderr
+
+
+def test_a_root_crate_that_lists_itself_as_a_member_follows_the_bump_with_the_others(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    root = '[workspace]\nmembers = [".", "./crates/core/"]\n\n[workspace.package]\nversion = "0.1.0"\n\n' + _crate("app")
+    files = {"Cargo.toml": root, "crates/core/Cargo.toml": _crate("core-lib"), "Cargo.lock": _lock(("app", ""), ("core-lib", ""))}
+    work, cfg = _tree(tmp_path, monkeypatch, files)
+    adapters.get("cargo").write(work, cfg, "0.2.0-rc0")
+    assert (work / "Cargo.lock").read_text(encoding="utf-8").count('version = "0.2.0-rc0"') == 2
