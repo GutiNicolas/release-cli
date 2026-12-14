@@ -348,13 +348,14 @@ The first release on the branch pushes it to `origin`. After `-fv`, `release` re
 release status              # version, open candidate, last tag, branch vs origin, the last tag's connectors
 release status --json       # the same as one JSON object (--no-fetch skips the fetch)
 release history             # releases of this repo, newest first (--limit N, --finals, --json)
+release connectors status <tag> --json   # one tag's saved connector runs, results included
 release notes [tag]         # markdown notes since the previous tag (default: the latest tag)
 release undo 2.75.0-rc1     # deletes that candidate's tags on origin and locally, after asking (--force skips)
 ```
 
 `release history` shows, under each release, the connector runs saved on this machine: status, time, the error, and for a connector that did not finish, the command that resumes it. It only reads.
 
-`release undo` only takes candidates, because someone may already use a final. It does not rewrite history: the version commits stay, so the next `release -rc` creates the next number. It cancels a pending cursor-review of that tag and forgets its saved connector runs. A GitHub Release or a deploy made from the tag is not undone; remove it yourself (`gh release delete <tag>`).
+`release undo` only takes candidates, because someone may already use a final. It does not rewrite history: the version commits stay, so the next `release -rc` creates the next number. It cancels a pending cursor-review of that tag and forgets its saved connector runs, deleting the logs they saved. A GitHub Release or a deploy made from the tag is not undone; remove it yourself (`gh release delete <tag>`).
 
 ## Doctor
 

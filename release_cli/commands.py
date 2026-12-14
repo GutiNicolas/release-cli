@@ -88,6 +88,7 @@ def build_parser() -> argparse.ArgumentParser:
     _defaults_flag(run)
     status = chsub.add_parser("status", help="show the saved state and review jobs of <tag>")
     status.add_argument("tag")
+    status.add_argument("--json", action="store_true", help="print the saved run, results included, as one JSON object")
 
     hook = sub.add_parser("hook", help="add a pre-push hook (shell command) to this project")
     hsub = hook.add_subparsers(dest="action", required=True)
@@ -154,7 +155,7 @@ def main(argv: list[str]) -> None:
             if ns.action == "run":
                 connectors_run(ns.tag, start=ns.start, only=ns.only, defaults=ns.defaults, dry_run=ns.dry_run)
             else:
-                connectors_status(ns.tag)
+                connectors_status(ns.tag, as_json=ns.json)
         elif ns.command == "update":
             update_command(ns)
         elif ns.command == "status":
@@ -559,12 +560,25 @@ def interrupted_hint(cwd: Path, tag: str) -> str:
     return f"no connector ran yet; run them: release connectors run {tag}"
 
 
-def connectors_status(tag: str) -> None:
+def connectors_status(tag: str, *, as_json: bool = False) -> None:
     cwd = Path.cwd()
     cfg = _require_project(cwd)
     _version, version = _version_and_primary(cfg, tag)  # runs are saved under the primary tag
     repo = cx.repo_name(gitops.remote_url(), cwd)
     state = cx.load_state(repo, version)
+    if as_json:
+        saved = (state or {}).get("connectors", {})
+        data = {
+            "repo": repo,
+            "tag": version,
+            "state_file": None if state is None else str(cx.state_path(repo, version)),
+            "connectors": {
+                name: entry | ({"resume": cx.resume_hint(version, name)} if entry.get("status") != "ok" else {})
+                for name, entry in saved.items()
+            },
+        }
+        print(json.dumps(data, indent=2))
+        return
     if state is None:
         info(f"no connector runs saved for {repo} {version}")
     else:
@@ -704,6 +718,10 @@ def undo(cwd: Path, tag: str, *, force: bool, ask: prompts.Ask = input) -> None:
     if cursor_review.cancel(repo, primary):
         info("cancelled the pending cursor-review")
     cx.state_path(repo, primary).unlink(missing_ok=True)
+    logs = cx.run_dir_path(repo, primary)
+    shutil.rmtree(logs, ignore_errors=True)
+    if logs.exists():
+        warn(f"could not delete {logs}; remove it yourself")
     info(f"deleted the tags of {version}. if a GitHub Release or a deploy was made from it, remove that too (e.g. gh release delete {primary})")
 
 

@@ -748,6 +748,22 @@ def state_path(repo: str, tag: str) -> Path:
     return runs_dir() / repo / f"{tag}.json"
 
 
+def run_dir_path(repo: str, tag: str) -> Path:
+    """Where the connectors of one run may leave files (full logs); `release undo` deletes it."""
+    return runs_dir().absolute() / repo / tag
+
+
+def _make_run_dir(repo: str, tag: str, alert: Callable[[str], None]) -> str | None:
+    path = run_dir_path(repo, tag)
+    try:
+        path.mkdir(parents=True, exist_ok=True)
+        path.chmod(0o700)  # mkdir's mode is cut by the umask and ignored when the folder exists
+    except OSError as exc:
+        alert(f"warning: cannot create {path} ({exc.strerror or exc}); connectors get no run_dir")
+        return None
+    return str(path)
+
+
 def load_state(repo: str, tag: str) -> dict[str, Any] | None:
     path = state_path(repo, tag)
     if not path.is_file():
@@ -895,6 +911,7 @@ def run_chain(
             alert("  dry-run: nothing was tagged, pushed or published")
         else:
             alert(f"  the tag {tag} stays pushed. resume: {resume_hint(tag, conn.name)}")
+            alert(f"  details: release connectors status {tag} --json")
         if outcome.ctrl_c:
             raise ChainInterrupted(conn.name)
         return outcome.status != "ok" and conn.break_on_error
@@ -921,6 +938,7 @@ def run_chain(
                 "config": dict(conn.config),
                 "resume_job_id": resume_job,
                 "out_dir": None,
+                "run_dir": None,
             }
             log(f"CONNECTOR {conn.name}" + (f" (resuming job {resume_job})" if resume_job else ""))
             try:
@@ -971,6 +989,7 @@ def run_chain(
         if report is not None:
             report["dir"] = str(out_dir)
         log(f"DRY-RUN DIR: {out_dir}")
+    run_dir = _make_run_dir(context["repo"], tag, alert) if ready and not dry_run else None
 
     for conn in conns:
         if conn.name in early:
@@ -984,7 +1003,7 @@ def run_chain(
             continue
         request, answers, timeout, resume_job = planned
         log(f"running {conn.name}" + (f" (resuming job {resume_job})" if resume_job else ""))
-        run_request = {**request, "action": "run", "answers": answers, "out_dir": str(out_dir) if out_dir else None}
+        run_request = {**request, "action": "run", "answers": answers, "out_dir": str(out_dir) if out_dir else None, "run_dir": run_dir}
         outcome = run_connector(conn, run_request, timeout)
         if record(conn, outcome, resume_job):
             log(f"  break_on_error: chain stopped after {conn.name}")

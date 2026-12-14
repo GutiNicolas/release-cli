@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import os
+import stat
 import sys
 from pathlib import Path
 from typing import Any
@@ -420,3 +422,44 @@ def test_interrupt_hint_points_to_run_when_nothing_ran(project: Path) -> None:
     install_fakes(("a", "echo"))
     run(project)
     assert commands.interrupted_hint(project, "1.5.0-rc0") == "see: release connectors status 1.5.0-rc0"
+
+
+def mode_of(path: str) -> int:
+    return stat.S_IMODE(os.stat(path).st_mode)
+
+
+def test_run_dir_is_a_private_folder_given_only_to_a_real_run(project: Path) -> None:
+    install_fakes(("a", "safe"))
+    folder = connectors.run_dir_path(project.name, "1.5.0-rc0")
+    run(project, dry_run=True)
+    assert not folder.exists()
+    assert [c["request"]["run_dir"] for c in calls(project)] == [None, None]
+    folder.mkdir(parents=True)
+    folder.chmod(0o755)
+    run(project)
+    assert [c["request"]["run_dir"] for c in calls(project)[2:]] == [None, str(folder)]
+    assert folder.is_absolute() and mode_of(str(folder)) == 0o700
+
+
+def test_run_dir_unwritable_warns_and_the_connector_still_runs(project: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    install_fakes(("a", "echo"))
+    folder = connectors.run_dir_path(project.name, "1.5.0-rc0")
+    folder.parent.mkdir(parents=True)
+    folder.write_text("a file where the folder goes", encoding="utf-8")
+    ok, state = run(project)
+    assert ok and state["a"]["status"] == "ok"
+    assert run_requests(project)[0]["run_dir"] is None
+    assert f"cannot create {folder}" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("behavior", ["fail", "interrupt"])
+def test_details_line_follows_the_resume_hint_except_on_a_dry_run(project: Path, capsys: pytest.CaptureFixture[str], behavior: str) -> None:
+    install_fakes(("a", behavior))
+    run(project)
+    lines = capsys.readouterr().out.splitlines()
+    resume = next(i for i, line in enumerate(lines) if "resume: release connectors run" in line)
+    assert lines[resume + 1].strip() == "details: release connectors status 1.5.0-rc0 --json"
+    install_fakes(("a", "safe-fail"))
+    run(project, dry_run=True)
+    out = capsys.readouterr().out
+    assert "a: failed" in out and "details:" not in out
