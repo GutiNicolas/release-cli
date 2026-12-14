@@ -29,19 +29,59 @@ def _load(path: Path) -> dict[str, Any]:
         raise AdapterError(f"cannot parse {path}: {exc}") from exc
 
 
+_DEP_TABLES = ("dependencies", "dev-dependencies", "build-dependencies")
+
+
+def _dep_tables(data: dict[str, Any]) -> list[dict[str, Any]]:
+    """Every dependency table of a manifest: the three kinds, plain and under each `target.<cfg>`."""
+    holders = [data, *(t for t in (data.get("target") or {}).values() if isinstance(t, dict))]
+    return [table for holder in holders for kind in _DEP_TABLES if isinstance(table := holder.get(kind), dict)]
+
+
 def _members(root: Path, data: dict[str, Any]) -> list[Path]:
-    """Manifest paths of the workspace members, root package first; globs expanded, `exclude` removed."""
+    """Manifest paths of the workspace members, root package first.
+
+    Globs are expanded and `exclude` removed (with everything under it). Like cargo, path dependencies that live
+    inside the root are members too, transitively; a root without `[workspace]` has no members besides itself.
+    """
+    root_manifest = (root / DEFAULT_VERSION_FILE).resolve()
     out: list[Path] = [root / DEFAULT_VERSION_FILE] if "package" in data else []
-    ws = data.get("workspace") or {}
+    ws = data.get("workspace")
+    if not isinstance(ws, dict):
+        return out
+    root_dir = root.resolve()
+    excluded = {p.resolve() for pattern in ws.get("exclude") or [] for p in root.glob(pattern)}
 
-    def expand(patterns: list[str]) -> set[Path]:
-        return {p.resolve() for pattern in patterns for p in root.glob(pattern) if (p / DEFAULT_VERSION_FILE).is_file()}
+    def allowed(directory: Path) -> bool:
+        return not any(directory == e or e in directory.parents for e in excluded)
 
-    excluded = expand(ws.get("exclude") or [])
-    for found in sorted(expand(ws.get("members") or []) - excluded):
-        manifest = found / DEFAULT_VERSION_FILE
-        if manifest.resolve() != (root / DEFAULT_VERSION_FILE).resolve() and manifest not in out:
-            out.append(manifest)
+    seen = {m.resolve() for m in out}
+    queue = [m for m in out]
+    for pattern in ws.get("members") or []:
+        for found in sorted(root.glob(pattern)):
+            manifest = found / DEFAULT_VERSION_FILE
+            if manifest.is_file() and allowed(found.resolve()) and manifest.resolve() not in seen:
+                seen.add(manifest.resolve())
+                out.append(manifest)
+                queue.append(manifest)
+    shared = ws.get("dependencies") if isinstance(ws.get("dependencies"), dict) else {}
+    while queue:
+        manifest = queue.pop(0)
+        data_of = data if manifest.resolve() == root_manifest else _load(manifest)
+        for table in _dep_tables(data_of):
+            for name, dep in table.items():
+                if isinstance(dep, dict) and dep.get("workspace") is True and isinstance(shared.get(name), dict):
+                    target, base = shared[name].get("path"), root_dir
+                else:
+                    target, base = (dep.get("path") if isinstance(dep, dict) else None), manifest.parent.resolve()
+                if not isinstance(target, str):
+                    continue
+                directory = (base / target).resolve()
+                found_manifest = directory / DEFAULT_VERSION_FILE
+                if (directory == root_dir or root_dir in directory.parents) and allowed(directory) and found_manifest.is_file() and found_manifest not in seen:
+                    seen.add(found_manifest)
+                    out.append(root / directory.relative_to(root_dir) / DEFAULT_VERSION_FILE)
+                    queue.append(found_manifest)
     return out
 
 
@@ -62,7 +102,8 @@ def _read_version(root: Path, manifest: Path) -> tuple[str, list[str]]:
     if not _VERSION.fullmatch(version):
         raise AdapterError(f"{manifest.name}: version must be X.Y.Z[-rcN][-SNAPSHOT]; read {version!r}")
     followers: list[str] = []
-    for member in _members(root, data):
+    members = _members(root, data)
+    for member in members:
         package = root_package if member == manifest else (_load(member).get("package") or {})
         literal = package.get("version")
         is_source = member == manifest and shared is None

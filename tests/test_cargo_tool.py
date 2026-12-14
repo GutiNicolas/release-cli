@@ -198,3 +198,59 @@ def test_lock_dependency_strings_with_a_name_and_version_follow_the_bump_only_fo
     text = (work / "Cargo.lock").read_text(encoding="utf-8")
     assert ' "core-lib 0.2.0-rc0",\n "core-lib 0.1.0 (registry+https://example.test/index)",\n "other 0.1.0",\n' in text
     assert text.count('version = "0.1.0"\nsource') == 1
+
+
+@pytest.mark.parametrize("via", ["member", "workspace"])
+def test_path_dependencies_inside_the_workspace_are_members_too(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, via: str) -> None:
+    extra = '\n[workspace.dependencies]\nhelper = { path = "helper" }\n' if via == "workspace" else ""
+    dep = "helper = { workspace = true }" if via == "workspace" else 'helper = { path = "../../helper" }'
+    # Not members: an excluded crate and one outside the root (both may pin a version); only `helper` follows, through a cycle.
+    others = 'skipped = { path = "../../skipped", version = "5.0.0" }\nfar = { path = "../../../far", version = "1.0.0" }\n'
+    work, cfg = _tree(
+        tmp_path,
+        monkeypatch,
+        {
+            "Cargo.toml": WS.format(extra=extra).replace('"crates/core"]', '"crates/core"]\nexclude = ["skipped"]'),
+            "crates/app/Cargo.toml": _crate("app", f"\n[dependencies]\n{dep}\n{others}"),
+            "crates/core/Cargo.toml": _crate("core-lib"),
+            "helper/Cargo.toml": _crate("helper", '\n[dependencies]\napp = { path = "../crates/app" }\n'),
+            "skipped/Cargo.toml": '[package]\nname = "skipped"\nversion = "5.0.0"\n',
+            "Cargo.lock": _lock(("app", ""), ("core-lib", ""), ("helper", ""), ("skipped", "")),
+        },
+    )
+    adapters.get("cargo").write(work, cfg, "0.2.0-rc0")
+    lock = (work / "Cargo.lock").read_text(encoding="utf-8")
+    assert lock.count('version = "0.2.0-rc0"') == 3 and lock.count('version = "0.1.0"') == 1
+
+
+def test_an_implicit_member_with_its_own_version_is_refused(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    base = {"Cargo.toml": WS.format(extra=""), "crates/app/Cargo.toml": _crate("app"), "crates/core/Cargo.toml": _crate("core-lib")}
+    late = {
+        "crates/app/Cargo.toml": _crate("app", '\n[dependencies]\nhelper = { path = "../../helper" }\n'),
+        "helper/Cargo.toml": '[package]\nname = "helper"\nversion = "0.5.0"\n',
+    }
+    work, cfg = _tree(tmp_path, monkeypatch, base, late)
+    with pytest.raises(AdapterError, match=r"helper/Cargo\.toml"):
+        adapters.get("cargo").read(work, cfg)
+
+
+@pytest.mark.skipif(shutil.which("cargo") is None, reason="needs the rust toolchain")
+def test_cargo_still_resolves_the_lock_when_a_helper_outside_the_members_list_follows_the_bump(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    work, cfg = _tree(
+        tmp_path,
+        monkeypatch,
+        {
+            "Cargo.toml": WS.format(extra=""),
+            "crates/app/Cargo.toml": _crate("app", '\n[dependencies]\nhelper = { path = "../../helper" }\n'),
+            "crates/app/src/lib.rs": "",
+            "crates/core/Cargo.toml": _crate("core-lib"),
+            "crates/core/src/lib.rs": "",
+            "helper/Cargo.toml": _crate("helper"),
+            "helper/src/lib.rs": "",
+        },
+    )
+    subprocess.run(["cargo", "generate-lockfile", "--offline"], cwd=work, check=True, capture_output=True)
+    git(work, "add", "Cargo.lock")
+    adapters.get("cargo").write(work, cfg, "0.3.0-rc1")
+    done = subprocess.run(["cargo", "metadata", "--locked", "--offline", "--format-version", "1"], cwd=work, capture_output=True, text=True)
+    assert done.returncode == 0, done.stderr
