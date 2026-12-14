@@ -178,26 +178,31 @@ def _lock(*blocks: str) -> str:
 
 
 WS = '[workspace]\nmembers = ["crates/app", "crates/core"]\n\n[workspace.package]\nversion = "0.1.0"\n{extra}'
+PINNED = {
+    "[dependencies]": ("crates/app/Cargo.toml", _crate("app", '\n[dependencies]\ncore-lib = { path = "../core", version = "0.1.0" }\n')),
+    "[dev-dependencies]": ("crates/app/Cargo.toml", _crate("app", '\n[dev-dependencies]\ncore-lib = { path = "../core", version = "0.1.0" }\n')),
+    "[build-dependencies]": ("crates/app/Cargo.toml", _crate("app", '\n[build-dependencies]\ncore-lib = { path = "../core", version = "0.1.0" }\n')),
+    "target dependencies": ("crates/app/Cargo.toml", _crate("app", '\n[target.\'cfg(unix)\'.dev-dependencies]\ncore-lib = { path = "../core", version = "0.1.0" }\n')),
+}
 
 
-def test_lock_dependency_strings_with_a_name_and_version_follow_the_bump_only_for_workspace_crates(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("where", [*PINNED, "workspace.dependencies"])
+def test_a_path_dependency_on_a_workspace_crate_that_pins_a_version_is_refused_before_anything_is_written(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, where: str
 ) -> None:
-    lock = (
-        "version = 3\n\n"
-        '[[package]]\nname = "app"\nversion = "0.1.0"\ndependencies = [\n "core-lib 0.1.0",\n "core-lib 0.1.0 (registry+https://example.test/index)",\n "other 0.1.0",\n]\n\n'
-        '[[package]]\nname = "core-lib"\nversion = "0.1.0"\n\n'
-        '[[package]]\nname = "core-lib"\nversion = "0.1.0"\nsource = "registry+https://example.test/index"\n'
-    )
-    work, cfg = _tree(
-        tmp_path,
-        monkeypatch,
-        {"Cargo.toml": WS.format(extra=""), "crates/app/Cargo.toml": _crate("app"), "crates/core/Cargo.toml": _crate("core-lib"), "Cargo.lock": lock},
-    )
-    adapters.get("cargo").write(work, cfg, "0.2.0-rc0")
-    text = (work / "Cargo.lock").read_text(encoding="utf-8")
-    assert ' "core-lib 0.2.0-rc0",\n "core-lib 0.1.0 (registry+https://example.test/index)",\n "other 0.1.0",\n' in text
-    assert text.count('version = "0.1.0"\nsource') == 1
+    if where == "workspace.dependencies":
+        app = ("crates/app/Cargo.toml", _crate("app"))
+        root = WS.format(extra='\n[workspace.dependencies]\ncore-lib = { path = "crates/core", version = "0.1.0" }\n')
+    else:
+        app, root = PINNED[where], WS.format(extra="")
+    base = {"Cargo.toml": WS.format(extra=""), "crates/app/Cargo.toml": _crate("app"), "crates/core/Cargo.toml": _crate("core-lib")}
+    work, cfg = _tree(tmp_path, monkeypatch, base, late={"Cargo.toml": root, app[0]: app[1]})
+    adapter = adapters.get("cargo")
+    shown = "Cargo.toml" if where == "workspace.dependencies" else "crates/app/Cargo.toml"
+    for call in (lambda: adapter.read(work, cfg), lambda: adapter.write(work, cfg, "0.2.0-rc0")):
+        with pytest.raises(AdapterError, match=rf"{shown}.*core-lib.*remove `version`"):
+            call()
+    assert (work / "Cargo.toml").read_text(encoding="utf-8") == root
 
 
 @pytest.mark.parametrize("via", ["member", "workspace"])
@@ -232,6 +237,26 @@ def test_an_implicit_member_with_its_own_version_is_refused(tmp_path: Path, monk
     work, cfg = _tree(tmp_path, monkeypatch, base, late)
     with pytest.raises(AdapterError, match=r"helper/Cargo\.toml"):
         adapters.get("cargo").read(work, cfg)
+
+
+def test_lock_dependency_strings_with_a_name_and_version_follow_the_bump_only_for_workspace_crates(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    lock = (
+        "version = 3\n\n"
+        '[[package]]\nname = "app"\nversion = "0.1.0"\ndependencies = [\n "core-lib 0.1.0",\n "core-lib 0.1.0 (registry+https://example.test/index)",\n "other 0.1.0",\n]\n\n'
+        '[[package]]\nname = "core-lib"\nversion = "0.1.0"\n\n'
+        '[[package]]\nname = "core-lib"\nversion = "0.1.0"\nsource = "registry+https://example.test/index"\n'
+    )
+    work, cfg = _tree(
+        tmp_path,
+        monkeypatch,
+        {"Cargo.toml": WS.format(extra=""), "crates/app/Cargo.toml": _crate("app"), "crates/core/Cargo.toml": _crate("core-lib"), "Cargo.lock": lock},
+    )
+    adapters.get("cargo").write(work, cfg, "0.2.0-rc0")
+    text = (work / "Cargo.lock").read_text(encoding="utf-8")
+    assert ' "core-lib 0.2.0-rc0",\n "core-lib 0.1.0 (registry+https://example.test/index)",\n "other 0.1.0",\n' in text
+    assert text.count('version = "0.1.0"\nsource') == 1
 
 
 @pytest.mark.skipif(shutil.which("cargo") is None, reason="needs the rust toolchain")

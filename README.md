@@ -198,7 +198,7 @@ A release does not build anything by itself. To ship binaries, add the [`go-buil
 
 The version stays in `Cargo.toml`: `[workspace.package] version` when there is one, otherwise the root `[package] version`. Workspace members follow it with `version.workspace = true`; a member that sets its own version is refused, and the message names its `Cargo.toml` (one version per repository). The version is `X.Y.Z`, `X.Y.Z-rcN`, with or without `-SNAPSHOT`.
 
-A release edits the text of `Cargo.toml` (quotes, comments and line endings stay) and, when `Cargo.lock` is committed, the `version` of each workspace member in it, so `cargo build --locked` keeps working. Both files go in the release commit. `release` never runs `cargo` to do this, so it works where Rust is not installed. `release --init` in a folder with `Cargo.toml`:
+A release edits the text of `Cargo.toml` (quotes, comments and line endings stay) and, when `Cargo.lock` is committed, the `version` of each workspace member in it, so `cargo build --locked` keeps working. Path dependencies inside the workspace must not pin a `version` (the release refuses them and says which one). Both files go in the release commit. `release` never runs `cargo` to do this, so it works where Rust is not installed. `release --init` in a folder with `Cargo.toml`:
 
 - sets `tool = "cargo"` and `tag_format = ["v{version}"]`;
 - takes the artifact from `[package] name`; for a virtual workspace it proposes the only binary (or the only member) and asks you to confirm it.

@@ -85,6 +85,25 @@ def _members(root: Path, data: dict[str, Any]) -> list[Path]:
     return out
 
 
+def _pinned_internal_dependency(root: Path, data: dict[str, Any], members: list[Path], followers: set[Path]) -> None:
+    """Refuse a path dependency on a crate that follows the version while it pins `version`: the bump would break it."""
+    if not isinstance(data.get("workspace"), dict):
+        return
+    root_manifest = root / DEFAULT_VERSION_FILE
+    shared = (data["workspace"].get("dependencies")) or {}
+    places = [(root_manifest, [shared])] + [(m, _dep_tables(data if m == root_manifest else _load(m))) for m in members]
+    for manifest, tables in places:
+        for table in tables:
+            for name, dep in table.items():
+                if not (isinstance(dep, dict) and isinstance(dep.get("path"), str) and "version" in dep):
+                    continue
+                if (manifest.parent / dep["path"]).resolve() in followers:
+                    raise AdapterError(
+                        f"{_shown(root, manifest)}: dependency {name!r} is a path dependency inside the workspace and pins a version; "
+                        "remove `version` from it (the release bumps every crate, so a pinned version stops resolving)"
+                    )
+
+
 def _inherits(package: dict[str, Any]) -> bool:
     version = package.get("version")
     return isinstance(version, dict) and version.get("workspace") is True
@@ -102,6 +121,7 @@ def _read_version(root: Path, manifest: Path) -> tuple[str, list[str]]:
     if not _VERSION.fullmatch(version):
         raise AdapterError(f"{manifest.name}: version must be X.Y.Z[-rcN][-SNAPSHOT]; read {version!r}")
     followers: list[str] = []
+    follower_dirs: set[Path] = set()
     members = _members(root, data)
     for member in members:
         package = root_package if member == manifest else (_load(member).get("package") or {})
@@ -111,6 +131,8 @@ def _read_version(root: Path, manifest: Path) -> tuple[str, list[str]]:
             raise AdapterError(f"{_shown(root, member)} sets its own version {literal!r}; use version.workspace = true (one version per repository)")
         if (is_source or _inherits(package)) and isinstance(package.get("name"), str):
             followers.append(package["name"])
+            follower_dirs.add(member.parent.resolve())
+    _pinned_internal_dependency(root, data, members, follower_dirs)
     return version, followers
 
 
