@@ -23,14 +23,15 @@ app (Cargo workspace, eframe/egui with the glow backend, one binary); the design
 
 ## Decisions
 - **Build locally, not in hosted CI** (user, 2026-11-22). The connector builds the pushed tag where `release` runs.
-- **Cross-compiling a GUI app to Windows from macOS is unproven, so phase 1 has a spike** (T-01):
+- **Cross-compiling a GUI app to Windows from macOS is unproven, so phase 2 starts with a spike** (T-01):
   `x86_64-pc-windows-msvc` with `cargo-xwin` first, `x86_64-pc-windows-gnu` with mingw-w64 as the fallback. The user
   checks on their own Windows PC that the exe starts and shows its window (user, 2026-11-24). If neither works, stop
   and go back to the user before T-04. T-04 implements only the path(s) the spike proved.
 - **`cargo` tool adapter; the version stays in `Cargo.toml`** (no `VERSION` file; `CARGO_PKG_VERSION` stamps the
   binary, so no ldflags). Source: `[workspace.package] version` when present, else the root `[package] version`.
   Members with `version.workspace = true` follow it; a member with its own literal version makes `read` fail and
-  names it (one version per repository).
+  names it (one version per repository). Path dependencies inside the workspace are members too, and one that pins a
+  `version` is refused: the bump would leave a tree that doesn't resolve.
 - **`Cargo.lock`, when committed:** the adapter rewrites the `version` of each workspace member's `[[package]]` entry
   (path packages: no `source` line) with a text edit in the same commit, so `--locked` builds pass. No `cargo` call.
 - **Version format unchanged** (`X.Y.Z-rcN`, `-SNAPSHOT`, `X.Y.Z-rcN-SNAPSHOT`): all valid SemVer.
@@ -87,19 +88,19 @@ Triple → `os`/`arch`: `x86_64-pc-windows-*` → `windows/amd64`, `aarch64-pc-w
 **Order:** `cargo-build`, `sign`, `github-release`, then `slack-notify` / `cursor-review`.
 
 ## Phases and tasks
-### Phase 1: Rust projects tag, shared packaging, the cross-compile spike (shippable: `release -rc` tags a Rust app)
-Release PR: — · last reviewed: — · last signed off: — · open: —
+### Phase 1: Rust projects tag, shared packaging (shippable: `release -rc` tags a Rust app)
+Release PR: [#7](https://github.com/GutiNicolas/release-cli/pull/7) (merged) · last reviewed: d39b731 (2026-12-14, 4 findings, all fixed) · last signed off: — · open: —
 | Task | Repo | Depends on | Status | PR | Note |
 |---|---|---|---|---|---|
-| [T-01](tasks/T-01.md) Spike: Windows GUI exe cross-compiled on macOS (xwin, then mingw) | release-cli | — | todo | | gate: the user runs the exe on their Windows PC |
-| [T-02](tasks/T-02.md) `cargo` tool: detection, `Cargo.toml` + `Cargo.lock` versions | release-cli | — | todo | | parallel |
-| [T-03](tasks/T-03.md) Shared packaging: zip, bare binary, `sign` covers binaries | release-cli | — | todo | | parallel |
+| [T-02](tasks/T-02.md) `cargo` tool: detection, `Cargo.toml` + `Cargo.lock` versions | release-cli | — | merged | [#5](https://github.com/GutiNicolas/release-cli/pull/5) | |
+| [T-03](tasks/T-03.md) Shared packaging: zip, bare binary, `sign` covers binaries | release-cli | — | merged | [#6](https://github.com/GutiNicolas/release-cli/pull/6) | |
 
-### Phase 2: build connector
+### Phase 2: the cross-compile spike, build connector
 Release PR: — · last reviewed: — · last signed off: — · open: —
 | Task | Repo | Depends on | Status | PR | Note |
 |---|---|---|---|---|---|
-| [T-04](tasks/T-04.md) `cargo-build` connector and Rust fixture | release-cli | P1 (T-01 gate passed) | todo | | |
+| [T-01](tasks/T-01.md) Spike: Windows GUI exe cross-compiled on macOS (xwin, then mingw) | release-cli | — | needs you | | gate: the user runs the exe on their Windows PC; the build works, findings in `spike-windows.md` on branch `spike/cargo-windows-cross` |
+| [T-04](tasks/T-04.md) `cargo-build` connector and Rust fixture | release-cli | T-01 (gate passed) | todo | | first make the manifest lookup builder-neutral: `sign`, `github-release`, `homebrew-tap` and `npm-publish` read only the `go-build` result |
 
 ### Phase 3: first consumer
 | Task | Repo | Depends on | Status | PR | Note |
@@ -122,3 +123,9 @@ Release PR: — · last reviewed: — · last signed off: — · open: —
   files T-01–T-04 written.
 - 2026-11-24: approved by the user; plan put on main through a docs-only PR. Hypothesis and definition of done still
   pending in the user's words; the consumer's repo is named in its own plan.
+- 2026-11-25: integrate p1: T-02 (#5) and T-03 (#6) squash-merged into `release/cargo-rust-p1`; draft release PR #7.
+  T-01 still in progress (no PR yet).
+- 2026-12-14: release p1. T-01 moved to phase 2 (user: ship without the Windows check, which is still pending); the
+  spike's commit is on `spike/cargo-windows-cross`. Review of #7: four findings in the cargo adapter (pinned internal
+  path dependencies, implicit members, `"name version"` strings in the lock, `members = ["."]`), all fixed test-first.
+  The lock check with a real `cargo` passes. No version published.
