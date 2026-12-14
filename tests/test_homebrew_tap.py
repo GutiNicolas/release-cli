@@ -202,7 +202,11 @@ def test_missing_prerequisites_fail_with_what_to_do(tmp_path: Path, fake_gh: Pat
     assert _calls(fake_gh) == []
 
 
-def test_questions_declare_dry_run_safe_and_skip_non_github_remotes(tmp_path: Path) -> None:
+def test_questions_declare_dry_run_safe_and_skip_non_github_remotes_and_non_go_projects(tmp_path: Path) -> None:
+    # A Maven project has no go-build, so the tap was asking for `tap` and failing the chain after the deploy.
+    not_go = parse_questions(homebrew_tap.questions(_req(tmp_path, {})))
+    assert not not_go.applies and not_go.reason == "no go.mod at the repo root"
+    (tmp_path / "go.mod").write_text("module example.com/hello\n", encoding="utf-8")
     qs = parse_questions(homebrew_tap.questions(_req(tmp_path, {})))
     assert qs.applies and qs.dry_run_safe
     assert parse_questions(homebrew_tap.questions(_req(tmp_path, {}, remote_url="https://git.example.org/acme/hello.git"))).applies is False

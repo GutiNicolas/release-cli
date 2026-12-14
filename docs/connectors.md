@@ -46,6 +46,8 @@ Values a connector asks once per project (for example `version_tag`, `jira_proje
 
 After the push, every enabled connector asks its questions first (Enter takes that question's default, which the connector picks and can be `n`). Nothing runs until those answers are in. Then the connectors run in order, and each result is passed to the next as `prior`. `prior` during the questions is only a connector that already finished (a resume): a connector that needs an earlier result still asks up front and refuses at run time if that result is missing or failed.
 
+On a final release the answers are shown once more, connector by connector, before anything runs, and the chain runs only on an explicit `y`: Enter (the default `n`) asks the questions again, because a final's connectors can offer production defaults (a deploy's environment, for one). Answers saved for the project are not asked again; change them with `release edit`. Ctrl-C stops with the tags pushed and nothing run: `release connectors run <tag>` starts over. Release candidates, `--defaults` and `--dry-run` skip this review; with stdin closed and no `--defaults` it fails without running anything.
+
 - `break_on_error = true` (default for installed connectors): a failure stops the chain.
 - `break_on_error = false` (default for `cursor-review`): the next connector runs and sees the failure.
 - `--dry-run` shows the connector questions and never runs them. `--skip-connectors` skips the whole phase.
@@ -131,13 +133,15 @@ rc_dist_tag = "next"                   # RCs go under this tag, finals under "la
 # registry = "https://registry.npmjs.org/"
 ```
 
+It skips projects that set no `package_dir`, so it can stay enabled on a machine that also releases projects without an npm package.
+
 Release candidates (`0.1.0-rc0`) are published under `next`, so `npm install` keeps resolving the last final; finals under `latest`. Authentication: set the token once with `release secret set npm-token` (it is written to a temporary `.npmrc` for the one command and never logged), or leave it unset to use your own `npm login`. If you name a `token_secret` that is not set, the connector fails with the `release secret set <name>` command to run. If the version is already on the registry (a resumed run), the connector succeeds with `published: false` and uploads nothing.
 
 `release --dry-run` runs it too: it packs the tarball into the dry-run folder and runs `npm publish --dry-run`, so nothing reaches the registry.
 
 ## homebrew-tap
 
-Optional, built in: `release connector add homebrew-tap`, placed after `go-build` (and `github-release`) in the chain. For a final release it renders a Homebrew formula from the `go-build` manifest (the url and sha256 of every darwin and linux archive, `bin.install`, and a `test do` that runs `<binary> version`) and commits it to `Formula/<binary>.rb` in your tap repository with `gh api`, so `brew install owner/tap/<binary>` works. The commit is signed with the released repository's git `user.name` and `user.email` (set a noreply address there to keep your email out of a public tap); without them GitHub uses the token account's primary email. Release candidates are skipped and say so, and so is a real run where `github-release` did not publish the archives (declined, disabled or failed), because the formula would point at urls that do not exist. The formula lives only in the tap repository (and in the dry-run folder), not on the GitHub Release. It skips repositories whose `origin` is not on github.com, and a resume does not commit again when the tap already holds the same formula. On Homebrew 7 and later your users trust the formula once before installing it: `brew trust --formula owner/tap/<binary>`.
+Optional, built in: `release connector add homebrew-tap`, placed after `go-build` (and `github-release`) in the chain. For a final release it renders a Homebrew formula from the `go-build` manifest (the url and sha256 of every darwin and linux archive, `bin.install`, and a `test do` that runs `<binary> version`) and commits it to `Formula/<binary>.rb` in your tap repository with `gh api`, so `brew install owner/tap/<binary>` works. The commit is signed with the released repository's git `user.name` and `user.email` (set a noreply address there to keep your email out of a public tap); without them GitHub uses the token account's primary email. Release candidates are skipped and say so, and so is a real run where `github-release` did not publish the archives (declined, disabled or failed), because the formula would point at urls that do not exist. The formula lives only in the tap repository (and in the dry-run folder), not on the GitHub Release. It skips projects without a `go.mod` at the root (there is no `go-build` to package) and repositories whose `origin` is not on github.com, and a resume does not commit again when the tap already holds the same formula. On Homebrew 7 and later your users trust the formula once before installing it: `brew trust --formula owner/tap/<binary>`.
 
 ```toml
 # .release

@@ -42,6 +42,9 @@ class PublishError(RuntimeError):
 
 
 def questions(req: dict[str, Any]) -> dict[str, Any]:
+    # connectors are installed per machine, so this one is asked in every project; `package_dir` is what opts a project in
+    if "package_dir" not in (req.get("config") or {}):
+        return {"protocol": 1, "applies": False, "reason": "no `package_dir` under [connectors.npm-publish] in this project", "questions": []}
     return {"protocol": 1, "dry_run": "safe", "questions": []}
 
 

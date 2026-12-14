@@ -44,10 +44,12 @@ hooks vs connectors:
   connector  after the push. A Python program (protocol 1, JSON over stdin/stdout) installed with
              `release connector add <github-url>[@ref]`. Runs in order; results pass to the next.
              A connector NEVER deletes, moves, or re-creates the tag. Once the push succeeds the tag stays.
+             On a final, the answers are reviewed before anything runs: only `y` runs them, Enter asks again.
 
 resume (state in ~/.local/share/release/runs/{repo}/{tag}.json):
   build failed          fix it, then: release connectors run <tag>
   deploy failed         release connectors run <tag> --from platform-deploy   (reuses the saved build result)
+  Ctrl-C before a run   release connectors run <tag>                          (asks everything again)
   Ctrl-C during a poll  release connectors run <tag> --from <connector>        (re-polls the saved job_id)
   one connector only    release connectors run <tag> --only cursor-review
   what happened         release connectors status <tag>
@@ -455,7 +457,7 @@ def _post_push(
     except (ChainInterrupted, KeyboardInterrupt):
         if dry_run:
             fail("interrupted. nothing was tagged, pushed or published", 130)
-        fail(f"interrupted. the tags stay pushed. see: release connectors status {cfg.tags.primary(release_ver)}", 130, pushed=True, version=release_ver)
+        fail(f"interrupted. the tags stay pushed. {commands.interrupted_hint(cwd, cfg.tags.primary(release_ver))}", 130, pushed=True, version=release_ver)
     except (ConnectorError, ConfigError) as exc:
         fail(f"{exc} (release {release_ver} tags are not touched)")
 

@@ -382,3 +382,41 @@ def test_final_refuses_a_chain_where_jira_comes_after_the_deploy(project: Path) 
     assert not ok and calls(project) == []
     rc = commands.post_push(project, cfg, "1.5.0-rc0", "abc123", defaults=True, dry_run=False, ask=lambda _p: "")
     assert rc and [c["request"]["connector"] for c in calls(project) if c["action"] == "run"] == ["platform-deploy", "jira"]
+
+
+def test_final_runs_only_after_an_explicit_yes_and_enter_asks_again(project: Path) -> None:
+    # A final's connectors offer production defaults (prd); Enter out of an RC habit must not take them.
+    install_fakes(("a", "types"))
+    cfg = load(project)
+    assert cfg is not None
+    prompts: list[str] = []
+    replies = iter(["y", "", "DEMO", "", "y", "dev", "y"])
+
+    def ask(prompt: str) -> str:
+        prompts.append(prompt)
+        return next(replies)
+
+    assert commands.post_push(project, cfg, "1.5.0", "abc123", defaults=False, dry_run=False, ask=ask)
+    assert [r["answers"] for r in run_requests(project)] == [{"go": True, "env": "dev", "key": "DEMO"}]
+    assert sum("Run these connectors for final 1.5.0?" in p for p in prompts) == 2
+
+
+def test_final_with_closed_stdin_at_the_review_runs_nothing(project: Path) -> None:
+    install_fakes(("a", "echo"))
+    cfg = load(project)
+    assert cfg is not None
+
+    def closed(_prompt: str) -> str:
+        raise EOFError
+
+    with pytest.raises(connectors.MissingAnswer, match="release connectors run 1.5.0"):
+        commands.post_push(project, cfg, "1.5.0", "abc123", defaults=False, dry_run=False, ask=closed)
+    assert run_requests(project) == []
+
+
+def test_interrupt_hint_points_to_run_when_nothing_ran(project: Path) -> None:
+    # Ctrl-C during the questions saves no run; `connectors status` would only say "no connector runs saved".
+    assert commands.interrupted_hint(project, "1.5.0") == "no connector ran yet; run them: release connectors run 1.5.0"
+    install_fakes(("a", "echo"))
+    run(project)
+    assert commands.interrupted_hint(project, "1.5.0-rc0") == "see: release connectors status 1.5.0-rc0"
