@@ -52,7 +52,13 @@ resume (state in ~/.local/share/release/runs/{repo}/{tag}.json):
   Ctrl-C before a run   release connectors run <tag>                          (asks everything again)
   Ctrl-C during a poll  release connectors run <tag> --from <connector>        (re-polls the saved job_id)
   one connector only    release connectors run <tag> --only cursor-review
-  what happened         release connectors status <tag>
+  safe deploy           release connectors run <tag> --only platform-safe-deploy   (cancel or promote; installed disabled)
+  what happened         release connectors status <tag>   (--json: the saved run with results, one object for agents)
+
+jira (once per machine, then once per repo):
+  release connector add jira   (asks base_url and email)   release secret set jira-token
+  release edit global set jira status_path '["To Do", "In Test", "Done"]'   (optional: rc_status, rc_environment)
+  release edit config set jira project_key <KEY>   (in each repo; Jira is then required there)
 
 commands:
   release connector add|ls|update|remove   release connectors run|status <tag>
@@ -71,7 +77,7 @@ CI: --defaults with --json (one JSON object on stdout) or --quiet (result line o
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="release",
-        description="Create a release candidate or finalize it. Rewrites only the project version field for Maven, Gradle, sbt, or Go (VERSION file).",
+        description="Create a release candidate or finalize it. Rewrites only the project version field for Maven, Gradle, sbt, Go (VERSION file), or Cargo (Cargo.toml and Cargo.lock).",
         epilog=HELP_EPILOG,
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
