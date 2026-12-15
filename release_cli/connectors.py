@@ -802,6 +802,22 @@ def jira_after_deploy(conns: list[Connector]) -> str | None:
     return None
 
 
+def rc_order(conns: list[Connector], context: dict[str, Any], log: Callable[[str], None]) -> list[Connector]:
+    """This run's chain. On a release candidate with `rc_status`, `jira` moves tickets only once the deploy
+    succeeded, so a `jira` that comes before its deploy connector goes right after it."""
+    jira = next((c for c in conns if c.name == "jira" and c.enabled), None)
+    if context.get("mode") != "rc" or jira is None or not jira.config.get("rc_status"):
+        return conns
+    deploy = jira.config.get("deploy_connector")
+    deploy = "platform-deploy" if deploy is None else str(deploy)  # "" means there is no deploy to wait for
+    at = conns.index(jira)
+    after = next((i for i, c in enumerate(conns) if c.name == deploy and c.enabled), None)
+    if after is None or after <= at:
+        return conns
+    log(f"jira runs after {deploy} on this release candidate, so tickets move once the deploy has finished")
+    return [*conns[:at], *conns[at + 1 : after + 1], jira, *conns[after + 1 :]]
+
+
 def _shown(value: Any) -> str:
     if isinstance(value, bool):
         return "yes" if value else "no"

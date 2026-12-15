@@ -486,6 +486,7 @@ def post_push(
         info("CONNECTORS: none")
         return True
     context = cx.build_context(cwd, gitops.remote_url(), cfg.tags, release_version, sha)
+    conns = cx.rc_order(conns, context, log=info)
     state = cx.load_state(context["repo"], context["tag"]) or cx.new_state(context)
     state.update({k: v for k, v in context.items() if k != "protocol"})
     saved = state.setdefault("connectors", {})
