@@ -6,7 +6,7 @@ import json
 import re
 import subprocess
 import threading
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from typing import Any
@@ -14,9 +14,10 @@ from typing import Any
 import pytest
 
 from release_cli import jira_connector as jc
-from release_cli.connectors import parse_questions, parse_run, save_release_toml
+from release_cli.connectors import Connector, collect_answers, parse_questions, parse_run, save_release_toml
 
 TOKEN = "tok-s3cret-for-tests"
+OPT_IN = "release edit config set jira project_key ABC"
 WORKFLOW = {  # status -> transitions Jira offers from it
     "Code Review Approved": [{"id": "31", "name": "Entregado", "to": {"name": "Entregado"}}],
     "In Progress": [{"id": "21", "name": "Code Review", "to": {"name": "Code Review"}}],
@@ -235,12 +236,18 @@ def test_token_never_reaches_output_even_when_jira_echoes_it(jira: FakeJira, tmp
         assert TOKEN not in text and basic not in text and basic.split()[1] not in text
 
 
-@pytest.mark.parametrize(("mode", "version", "blocked"), [("rc", "1.0.0-rc1", False), ("fv", "1.0.0", True)])
-def test_not_configured_skips_an_rc_and_blocks_a_final(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str, version: str, blocked: bool) -> None:
+@pytest.mark.parametrize(
+    ("mode", "version", "project", "blocked"),
+    [("rc", "1.0.0-rc1", "ABC", False), ("fv", "1.0.0", "ABC", True), ("rc", "1.0.0-rc1", "", False), ("fv", "1.0.0", "", False)],
+)
+def test_not_configured_applies_nowhere_and_blocks_only_a_final_with_project_key(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str, version: str, project: str, blocked: bool
+) -> None:
     # A final must not reach the deploy with the Jira version unreleased because the token is missing on this machine.
     monkeypatch.setattr(jc.secrets, "get", lambda name: None)  # never the real keychain
-    resp = parse_questions(jc.questions(req(tmp_path, mode=mode, version=version)))
+    resp = parse_questions(jc.questions(req(tmp_path, mode=mode, version=version, config={"project_key": project})))
     assert not resp.applies and resp.blocked is blocked and "release secret set jira-token" in (resp.reason or "")
+    assert (OPT_IN in (resp.reason or "")) is (not project)
 
 
 def test_token_is_not_sent_to_a_redirect_target(jira: FakeJira, tmp_path: Path) -> None:
@@ -268,8 +275,7 @@ def test_token_is_not_sent_to_a_redirect_target(jira: FakeJira, tmp_path: Path) 
     assert not result["ok"] and seen == []
 
 
-@pytest.fixture
-def repo(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+def init_repo(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, Callable[..., None]]:
     cfg = tmp_path / "gitconfig"
     cfg.write_text("[user]\n\tname = T\n\temail = t@example.com\n[init]\n\tdefaultBranch = main\n[commit]\n\tgpgsign = false\n[tag]\n\tgpgsign = false\n")
     monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(cfg))
@@ -281,6 +287,18 @@ def repo(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
         subprocess.run(["git", *args], cwd=root, check=True, capture_output=True)
 
     git("init")
+    return root, git
+
+
+def one_commit(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, message: str) -> Path:
+    root, git = init_repo(tmp_path, monkeypatch)
+    git("commit", "--allow-empty", "-m", message)
+    return root
+
+
+@pytest.fixture
+def repo(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    root, git = init_repo(tmp_path, monkeypatch)
     for i, msg in enumerate(["ABC-1 old work", "[manual-release] 1.0.0", "ABC-2 login (#4)", "XYZ-7 other team\n\nrefs ABC-3", "[manual-release] 1.1.0-rc1"]):
         (root / "f.txt").write_text(str(i))
         git("add", "-A")
@@ -302,7 +320,7 @@ def test_questions_offer_the_commits_since_previous_final_with_only_the_projects
     assert issues.options == ("ABC-2", "ABC-3", "XYZ-7")  # ABC-1 shipped in 1.0.0
     assert set(issues.default) == {"ABC-2", "ABC-3"}
     assert issues.labels[0] == "ABC-2 Login (Code Review Approved)"
-    assert {q.id for q in parsed.items} == {"issues"}  # project and transition already stored
+    assert {q.id for q in parsed.items} == {"update_jira", "issues"}  # project and transition already stored
 
 
 def test_first_time_asks_project_and_transition_and_ticks_by_the_answered_project(jira: FakeJira, repo: Path) -> None:
@@ -311,10 +329,10 @@ def test_first_time_asks_project_and_transition_and_ticks_by_the_answered_projec
     jira.add("XYZ-7", "Code Review Approved")
     parsed = parse_questions(jc.questions({**req(repo, version="1.1.0"), "config": {}}))
 
-    assert [q.id for q in parsed.items] == ["project_key", "delivered_transition", "issues"]
-    transition = parsed.items[1]
+    assert [q.id for q in parsed.items] == ["update_jira", "project_key", "delivered_transition", "issues"]
+    transition = parsed.items[2]
     assert transition.options == ("Entregado",) and transition.default == "Entregado"
-    issues = parsed.items[2]
+    issues = parsed.items[3]
     assert issues.default_for({"project_key": "ABC"}) == ["ABC-2", "ABC-3"]
     assert issues.default_for({"project_key": "XYZ"}) == ["XYZ-7"]
 
@@ -380,7 +398,7 @@ def test_linear_status_path_replaces_the_transition_question(jira: FakeJira, rep
     final = parse_questions(jc.questions({**req(repo, version="1.1.0"), "config": config}))
     rc = parse_questions(jc.questions({**req(repo, mode="rc", version="1.1.0-rc1"), "config": config}))
 
-    assert [q.id for q in final.items] == ["issues"]
+    assert [q.id for q in final.items] == ["update_jira", "issues"]
     assert "moved to 'In Test'" in rc.items[0].prompt  # ticking a ticket on an RC now writes to it
 
 
@@ -516,3 +534,92 @@ def test_unavailable_jira_mid_walk_fails_a_final_resumably_and_only_warns_an_rc(
     second = run_ok(jc.run(walk_req(tmp_path, ["ABC-1", "ABC-2"])))
 
     assert second["released"] and by_key(second)["ABC-1"]["steps"] == ["In Review", "In Test", "Done"]
+
+
+def test_final_asks_update_jira_first_and_answering_no_asks_nothing_else(jira: FakeJira, repo: Path) -> None:
+    jira.add("ABC-2", "To Do")
+    parsed = parse_questions(jc.questions({**req(repo, version="1.1.0"), "config": {"status_path": PATH}}))
+    first, *rest = parsed.items
+    asked: list[str] = []
+
+    def ask(prompt: str) -> str:
+        asked.append(prompt)
+        return "n"
+
+    answers = collect_answers(Connector(name="jira", command=[]), parsed.items, cwd=repo, project_values={}, defaults=False, ask=ask)
+
+    assert (first.id, first.type, first.default) == ("update_jira", "bool", True)
+    assert [q.when for q in rest] == [{"update_jira": True}] * 2  # project and tickets
+    assert answers == {"update_jira": False} and len(asked) == 1
+
+
+def test_declined_final_ends_ok_without_calling_jira_or_naming_a_version(
+    jira: FakeJira, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    outcome = parse_run(jc.run(req(tmp_path, answers={"update_jira": False})))
+
+    assert outcome.status == "ok" and jira.log == []
+    # no `jira_version`: nothing downstream may announce a version Jira does not have
+    assert set(outcome.result) == {"mode", "released", "issues", "reason"} and not outcome.result["released"]
+    assert "will refuse the deploy" in capsys.readouterr().err
+
+
+RC_AND_FINAL = pytest.mark.parametrize(("mode", "version"), [("rc", "1.0.0-rc1"), ("fv", "1.0.0")], ids=["rc", "final"])
+
+
+@RC_AND_FINAL
+@pytest.mark.parametrize(
+    ("commit", "config", "asked"),
+    [
+        ("chore: tidy up", {"project_key": "ABC"}, ["issues"]),
+        ("ABC-1 login", {}, ["project_key", "issues"]),
+        ("read files as UTF-8", {}, []),
+        ("chore: tidy up", {}, []),
+        ("ABC-1 login", {"status_path": "To Do"}, []),
+    ],
+    ids=["project-key", "ticket-in-jira", "only-a-look-alike", "no-keys", "bad-path-without-project-key"],
+)
+def test_applies_where_project_key_is_set_or_a_commit_names_a_ticket(
+    jira: FakeJira, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str, version: str, commit: str, config: dict[str, Any], asked: list[str]
+) -> None:
+    jira.add("ABC-1", "To Do")
+    root = one_commit(tmp_path, monkeypatch, commit)
+    request = req(root, mode=mode, version=version, config={"status_path": PATH, **config})
+    resp = parse_questions(jc.questions(request))
+
+    if asked:
+        assert resp.applies and [q.id for q in resp.items] == (["update_jira"] if mode == "fv" else []) + asked
+    else:
+        assert not resp.applies and not resp.blocked and OPT_IN in (resp.reason or "")
+        if "UTF-8" in commit:  # it looks like a key: only asking Jira says it is not one
+            assert ("GET", "/rest/api/3/issue/UTF-8") in jira.log
+
+
+@RC_AND_FINAL
+@pytest.mark.parametrize("config", [{"project_key": "ABC"}, {}], ids=["project-key", "none"])
+def test_applies_to_unreadable_commits_by_blocking_only_a_final_with_project_key(
+    jira: FakeJira, tmp_path: Path, mode: str, version: str, config: dict[str, Any]
+) -> None:
+    resp = parse_questions(jc.questions(req(tmp_path, mode=mode, version=version, config=config)))  # not a git repository
+
+    assert not resp.applies and resp.blocked is (mode == "fv" and bool(config)) and "commits" in (resp.reason or "")
+
+
+@RC_AND_FINAL
+@pytest.mark.parametrize("config", [{"project_key": "ABC"}, {}], ids=["project-key", "none"])
+def test_unavailable_jira_blocks_only_a_final_with_project_key(
+    jira: FakeJira, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str, version: str, config: dict[str, Any]
+) -> None:
+    jira.down_after = 0  # every call answers 500
+    root = one_commit(tmp_path, monkeypatch, "ABC-1 login")
+    resp = parse_questions(jc.questions(req(root, mode=mode, version=version, config=config)))
+
+    assert not resp.applies and "HTTP 500" in (resp.reason or "")
+    assert resp.blocked is (mode == "fv" and bool(config))
+
+
+def test_rc_questions_never_offer_to_skip_jira(jira: FakeJira, repo: Path) -> None:
+    jira.add("ABC-2", "To Do")
+    parsed = parse_questions(jc.questions({**req(repo, mode="rc", version="1.1.0-rc1"), "config": {}}))
+
+    assert [(q.id, q.when) for q in parsed.items] == [("project_key", {}), ("issues", {})]
