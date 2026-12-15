@@ -326,6 +326,24 @@ def test_questions_offer_the_commits_since_previous_final_with_only_the_projects
     assert {q.id for q in parsed.items} == {"update_jira", "issues"}  # project and transition already stored
 
 
+@pytest.mark.parametrize(
+    ("version", "expected"), [("1.1.0-rc1", ("ABC-1",)), ("1.1.0", ("ABC-1", "ABC-2"))], ids=["later-rc", "final"]
+)
+def test_an_rc_lists_its_series_tickets_since_the_last_final_not_since_the_previous_rc(
+    jira: FakeJira, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, version: str, expected: tuple[str, ...]
+) -> None:
+    root, git = init_repo(tmp_path, monkeypatch)
+    for msg, tag in [("ABC-9 old work", "1.0.0"), ("ABC-1 login", "1.1.0-rc0"), ("[release-cli] 1.1.0-rc1", "1.1.0-rc1"), ("ABC-2 fix", "1.1.0")]:
+        git("commit", "--allow-empty", "-m", msg)
+        git("tag", "-a", tag, "-m", tag)
+    for key in ["ABC-1", "ABC-2", "ABC-9"]:
+        jira.add(key, "In Progress")
+    mode = "rc" if "-rc" in version else "fv"
+    parsed = parse_questions(jc.questions(req(root, mode=mode, version=version)))
+
+    assert next(q for q in parsed.items if q.id == "issues").options == expected  # rc1..rc1 alone holds no ticket
+
+
 def test_first_time_asks_project_and_transition_and_ticks_by_the_answered_project(jira: FakeJira, repo: Path) -> None:
     jira.add("ABC-2", "Code Review Approved")
     jira.add("ABC-3", "Code Review Approved")
@@ -456,9 +474,10 @@ def test_rc_gate_open_moves_the_tickets(jira: FakeJira, tmp_path: Path, prior: d
 def test_ticket_past_the_goal_is_left_alone_and_never_moved_backwards(jira: FakeJira, tmp_path: Path) -> None:
     jira.add("ABC-1", "Done", workflow=ANY_STATUS)  # past rc_status
     jira.add("ABC-2", "In Review", workflow={"In Review": [move("To Do"), move("In Progress")]})
-    result = run_ok(jc.run(walk_req(tmp_path, ["ABC-1", "ABC-2"], mode="rc", prior=deployed())))
+    jira.add("ABC-3", "In Test", workflow=ANY_STATUS)  # at rc_status: an earlier RC of the series moved it
+    result = run_ok(jc.run(walk_req(tmp_path, ["ABC-1", "ABC-2", "ABC-3"], mode="rc", prior=deployed())))
 
-    assert {k: i["status"] for k, i in by_key(result).items()} == {"ABC-1": "already", "ABC-2": "warned"}
+    assert {k: i["status"] for k, i in by_key(result).items()} == {"ABC-1": "already", "ABC-2": "warned", "ABC-3": "already"}
     assert jira.writes() == []
 
 

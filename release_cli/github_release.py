@@ -54,14 +54,14 @@ def _plain(tag: str, scheme: TagScheme | None = None) -> ProjectVersion | None:
     return None if parsed.snapshot else parsed
 
 
-def previous_tag(tag: str, tags: list[str], scheme: TagScheme | None = None) -> str | None:
-    """Greatest primary tag strictly lower than `tag`. Finals only compare against finals."""
+def previous_tag(tag: str, tags: list[str], scheme: TagScheme | None = None, *, finals_only: bool = False) -> str | None:
+    """Greatest primary tag strictly lower than `tag`. Finals (and `finals_only`) only compare against finals."""
     scheme = scheme or TagScheme()
     current = parse(scheme.version_of(tag) or tag)
     best: tuple[tuple[int, int, int, float], str] | None = None
     for name in tags:
         candidate = _plain(name, scheme)
-        if candidate is None or (current.rc is None and candidate.rc is not None):
+        if candidate is None or ((finals_only or current.rc is None) and candidate.rc is not None):
             continue
         key = _key(candidate)
         if key < _key(current) and (best is None or key > best[0]):
@@ -85,9 +85,11 @@ def _git(root: Path, *args: str) -> str:
     return proc.stdout
 
 
-def commit_range(repo_root: Path, tag: str, *, end: str | None = None, scheme: TagScheme | None = None) -> tuple[str | None, str]:
-    """(previous tag, git range) of the commits `tag` ships: since the previous tag (a final: the previous final)."""
-    prev = previous_tag(tag, _git(repo_root, "tag", "--list").split(), scheme)
+def commit_range(
+    repo_root: Path, tag: str, *, end: str | None = None, scheme: TagScheme | None = None, since_final: bool = False
+) -> tuple[str | None, str]:
+    """(previous tag, git range) of the commits `tag` ships: since the previous tag (a final, or `since_final`: the previous final)."""
+    prev = previous_tag(tag, _git(repo_root, "tag", "--list").split(), scheme, finals_only=since_final)
     end = end or tag
     return prev, f"{prev}..{end}" if prev else end
 
