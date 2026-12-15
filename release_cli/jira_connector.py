@@ -7,6 +7,9 @@ On an RC it only warns about tickets that are not in a QA status; with `status_p
 them up to `rc_status` once the deploy succeeded. Jira Cloud only (REST v3, email + API token). The token
 comes from `release_cli.secrets` and is never part of a result.
 
+A final first asks `update_jira`. Jira is mandatory only where `project_key` is set: without it the connector
+applies when a commit key exists in Jira, and otherwise never blocks.
+
     python -m release_cli.jira_connector questions|run   (protocol 1 on stdin/stdout)
 """
 
@@ -40,6 +43,8 @@ LOOKUP_WORKERS = 8
 LOCAL_HOSTS = ("localhost", "127.0.0.1", "::1")
 DEFAULT_DEPLOY_CONNECTOR = "platform-deploy"
 SET_PATH = """release edit config set jira status_path '["To Do", "Done"]'"""
+OPT_IN = "release edit config set jira project_key ABC"
+DECLINED = "`update_jira` was answered no"
 NOT_CONFIGURED = (
     "Jira is not configured: set `[jira] base_url` and `email` in ~/.config/release/release.toml "
     "and store the API token with `release secret set jira-token`"
@@ -275,20 +280,30 @@ def _deploy_not_ready(config: dict[str, Any], prior: dict[str, Any]) -> str:
 def questions(req: dict[str, Any]) -> dict[str, Any]:
     config = req.get("config") or {}
     final = req.get("mode") == "fv"
+    stored = str(config.get("project_key") or "").strip()  # setting it is what makes Jira mandatory here
+
+    def skip(reason: str) -> dict[str, Any]:
+        if not stored:
+            reason += f". If this repository's tickets are in Jira: {OPT_IN}"
+        # a final must not reach the deploy with its Jira version unreleased
+        return {"protocol": 1, "applies": False, "blocked": final and bool(stored), "reason": reason, "questions": []}
+
     jira = client(config)
-    if isinstance(jira, str):  # a final must not reach the deploy with its Jira version unreleased
-        return {"protocol": 1, "applies": False, "blocked": final, "reason": jira, "questions": []}
+    if isinstance(jira, str):
+        return skip(jira)
     statuses = status_config(config)
     if isinstance(statuses, str):
-        return {"protocol": 1, "applies": False, "blocked": final, "reason": statuses, "questions": []}
+        return skip(statuses)
     path, rc_status = statuses
     try:
         keys = commit_keys(req)
         info = _lookup(jira, keys)
     except github_release.NotesError as exc:
-        return {"protocol": 1, "applies": False, "blocked": final, "reason": f"could not read the commits: {exc}", "questions": []}
+        return skip(f"could not read the commits: {exc}")
     except JiraError as exc:
-        return {"protocol": 1, "applies": False, "blocked": final, "reason": f"Jira refused the request: {exc}", "questions": []}
+        return skip(f"Jira refused the request: {exc}")
+    if not stored and not any(info.values()):
+        return skip("no commit of this version names a Jira ticket")
 
     def label(key: str) -> str:
         issue = info.get(key)
@@ -297,7 +312,6 @@ def questions(req: dict[str, Any]) -> dict[str, Any]:
         summary = str((issue.get("fields") or {}).get("summary") or "").strip()
         return " ".join(part for part in (key, summary, f"({_status_name(issue) or 'no status'})") if part)
 
-    stored = str(config.get("project_key") or "").strip()
     out: list[dict[str, Any]] = []
     if not stored:
         project_q: dict[str, Any] = {
@@ -340,6 +354,11 @@ def questions(req: dict[str, Any]) -> dict[str, Any]:
             {"if": {"project_key": p}, "default": [k for k in keys if _prefix(k) == p]} for p in sorted({_prefix(k) for k in keys})
         ]
     out.append(multi)
+    if final:  # many finals never reach production
+        for q in out:
+            q["when"] = {**q.get("when", {}), "update_jira": True}
+        prompt = f"Update Jira (deliver the tickets and release version {jira_version_name(req)})?"
+        out.insert(0, {"id": "update_jira", "type": "bool", "prompt": prompt, "default": True, "persist": "none"})
     return {"protocol": 1, "questions": out}
 
 
@@ -460,6 +479,9 @@ def run(req: dict[str, Any]) -> dict[str, Any]:
     answers = req.get("answers") or {}
     final = req.get("mode") == "fv"
     keys = [str(k) for k in answers.get("issues") or []]
+    if final and answers.get("update_jira") is False:  # no answer at all (an older saved request) counts as yes
+        print(f"Jira not updated: {DECLINED}. A deploy platform that demands a released version will refuse the deploy", file=sys.stderr)
+        return {"protocol": 1, "ok": True, "result": {"mode": "fv", "released": False, "issues": [], "reason": DECLINED}}
     jira = client(config)
     if isinstance(jira, str):
         if final:
