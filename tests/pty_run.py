@@ -10,14 +10,13 @@ import os
 import select
 import struct
 import subprocess
-import sys
 import time
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 
 import pytest
 
-if sys.platform == "win32":  # pragma: no cover - the import below does not exist there
+if os.name == "nt":  # pragma: no cover - the imports below do not exist there
     pytest.skip("a pseudo-terminal needs a POSIX system", allow_module_level=True)
 
 import fcntl

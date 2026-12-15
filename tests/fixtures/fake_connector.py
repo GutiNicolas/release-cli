@@ -45,8 +45,6 @@ if action == "questions":
         time.sleep(10)
     if behavior == "not-applies":
         reply({"protocol": 1, "applies": False, "questions": []})
-    if behavior == "no-manifest":
-        reply({"protocol": 1, "applies": False, "reason": "no manifest found; not a demo service", "questions": []})
     if behavior == "not-for-repo":
         reply({"protocol": 1, "applies": False, "reason": "no Dockerfile; not a Platform service", "questions": []})
     if behavior == "blocked":
@@ -75,6 +73,8 @@ if action == "questions":
             "other": {"pattern": "[A-Z][A-Z0-9_]+-[0-9]+"},
         }
         reply({"protocol": 1, "questions": [multi]})
+    if behavior == "no-manifest":
+        reply({"protocol": 1, "applies": False, "reason": "no manifest found; not a demo service", "questions": []})
     if behavior == "ok":
         reply({"protocol": 1, "questions": [{"id": "go", "type": "bool", "prompt": "Go?", "default": True}]})
     reply({"protocol": 1, "questions": [], "timeout_seconds": 1 if behavior == "slow-run" else 60})
