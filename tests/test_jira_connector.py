@@ -479,6 +479,13 @@ def test_ticket_in_a_done_status_outside_the_path_is_left_alone(jira: FakeJira, 
     assert jira.moves == 0 and jira.status("ABC-1") == "Cancelled"
 
 
+def test_status_path_entries_are_trimmed_before_matching(jira: FakeJira, tmp_path: Path) -> None:
+    jira.add("ABC-1", "To Do", workflow=linear("To Do", "In Test", "Done"))
+    result = run_ok(jc.run(walk_req(tmp_path, ["ABC-1"], status_path=["To Do", " In Test", "Done "], rc_status=" In Test")))
+
+    assert by_key(result)["ABC-1"]["status"] == "delivered" and jira.status("ABC-1") == "Done"
+
+
 def test_step_that_lands_backwards_stops_the_walk(jira: FakeJira, tmp_path: Path) -> None:
     jira.add("ABC-1", "In Progress", workflow={"In Progress": [move("In Review", lands="To Do")], "To Do": [move("In Progress")]})
     result = run_ok(jc.run(walk_req(tmp_path, ["ABC-1"])))

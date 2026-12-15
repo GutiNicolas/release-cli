@@ -198,8 +198,10 @@ def status_config(config: dict[str, Any]) -> tuple[list[str], str] | str:
         return ([], "") if rc_status in (None, "") else f"`rc_status` is set without `status_path`: {SET_PATH}"
     if not (isinstance(path, list) and path and all(isinstance(s, str) and s.strip() for s in path)):
         return f"`status_path` must be a list of statuses: {SET_PATH}"
+    path = [s.strip() for s in path]
     if rc_status in (None, ""):
         return path, ""
+    rc_status = rc_status.strip() if isinstance(rc_status, str) else rc_status
     if not (isinstance(rc_status, str) and rc_status.casefold() in [s.casefold() for s in path]):
         return f"`rc_status` {rc_status!r} is not in `status_path` ({', '.join(path)}): release edit config set jira rc_status '<one of them>'"
     return path, rc_status
