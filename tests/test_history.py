@@ -57,3 +57,51 @@ def test_json_carries_commit_and_connector_detail(released: None, repo, capsys: 
     build = rc0["connectors"]["platform-build"]
     assert build["status"] == "failed" and build["updated_at"] and build["resume"].endswith("--from platform-build")
     assert "resume" not in data["releases"][0]["connectors"]["platform-build"]
+
+
+def status_json(capsys: pytest.CaptureFixture[str], tag: str) -> dict:
+    capsys.readouterr()
+    main(["connectors", "status", tag, "--json"])
+    return json.loads(capsys.readouterr().out)  # the whole of stdout: nothing else may be printed there
+
+
+def test_status_json_carries_the_full_result_and_resume_only_when_not_ok(repo, capsys: pytest.CaptureFixture[str]) -> None:  # noqa: F811
+    install_fakes(("build", "echo"), ("deploy", "fail"))
+    with pytest.raises(SystemExit):
+        main(["-rc", "--defaults"])
+    data = status_json(capsys, "example-app-1.5.0-rc0")  # any tag form; the run is saved under the primary one
+    saved = connectors.load_state("example-app", "1.5.0-rc0")["connectors"]
+    assert data == {
+        "repo": "example-app",
+        "tag": "1.5.0-rc0",
+        "state_file": str(connectors.state_path("example-app", "1.5.0-rc0")),
+        "connectors": {"build": saved["build"], "deploy": saved["deploy"] | {"resume": "release connectors run 1.5.0-rc0 --from deploy"}},
+    }
+    assert data["connectors"]["deploy"]["result"] == {"status": "FAILURE"}
+
+
+def test_status_json_empty_without_a_saved_run(repo, capsys: pytest.CaptureFixture[str]) -> None:  # noqa: F811
+    assert status_json(capsys, "1.5.0-rc0") == {"repo": "example-app", "tag": "1.5.0-rc0", "state_file": None, "connectors": {}}
+
+
+def test_status_text_is_unchanged(released: None, capsys: pytest.CaptureFixture[str]) -> None:
+    capsys.readouterr()
+    main(["connectors", "status", "1.5.0-rc0"])
+    saved = connectors.load_state("example-app", "1.5.0-rc0")["connectors"]["platform-build"]
+    assert capsys.readouterr().out.splitlines() == [
+        f"example-app 1.5.0-rc0 ({connectors.state_path('example-app', '1.5.0-rc0')})",
+        f"  platform-build: failed at {saved['updated_at']} - FAILURE",
+        "    resume: release connectors run 1.5.0-rc0 --from platform-build",
+    ]
+
+
+def test_undo_run_dir_and_state_of_that_tag_only(repo) -> None:  # noqa: F811
+    install_fakes(("build", "echo"))
+    main(["-rc", "--defaults"])
+    main(["-rc", "--defaults"])
+    undone, kept = (connectors.run_dir_path("example-app", f"1.5.0-rc{n}") for n in (0, 1))
+    for folder in (undone, kept):
+        (folder / "build.log").write_text("log", encoding="utf-8")
+    main(["undo", "1.5.0-rc0", "--force"])
+    assert not undone.exists() and not connectors.state_path("example-app", "1.5.0-rc0").exists()
+    assert (kept / "build.log").is_file() and connectors.state_path("example-app", "1.5.0-rc1").is_file()
