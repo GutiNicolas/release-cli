@@ -48,6 +48,7 @@ After the push, every enabled connector asks its questions first (Enter takes th
 
 On a final release the answers are shown once more, connector by connector, before anything runs, and the chain runs only on an explicit `y`: Enter (the default `n`) asks the questions again, because a final's connectors can offer production defaults (a deploy's environment, for one). Answers saved for the project are not asked again; change them with `release edit`. Ctrl-C stops with the tags pushed and nothing run: `release connectors run <tag>` starts over. Release candidates, `--defaults` and `--dry-run` skip this review; with stdin closed and no `--defaults` it fails without running anything.
 
+- On a release candidate with [`rc_status`](#status-path) set, `jira` waits for its deploy: when the deploy connector (`platform-deploy`, or `deploy_connector`) is enabled and comes later in the chain, `jira` is asked and run right after it, for that run only. The saved order does not change, `--dry-run` shows the same order and `--from` follows it. Finals keep the saved order.
 - `break_on_error = true` (default for installed connectors): a failure stops the chain.
 - `break_on_error = false` (default for `cursor-review`): the next connector runs and sees the failure.
 - `--dry-run` shows the connector questions and never runs them. `--skip-connectors` skips the whole phase.
