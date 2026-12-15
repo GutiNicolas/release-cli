@@ -26,8 +26,28 @@ WORKFLOW = {  # status -> transitions Jira offers from it
 }
 
 
+STATUS_IDS = {"To Do": "1", "In Progress": "2", "In Review": "3", "In Test": "4", "Done": "5"}
+PATH = list(STATUS_IDS)
+
+
+def move(target: str, fields: dict[str, Any] | None = None, lands: str | None = None) -> dict[str, Any]:
+    """A transition to `target`; `lands` is where a post function really leaves the ticket."""
+    to = {"name": target, "id": STATUS_IDS.get(target, "")}
+    return {"id": f"to-{STATUS_IDS.get(target)}", "name": f"Move to {target}", "to": to, "fields": fields or {}, "lands": lands or target}
+
+
+def linear(*statuses: str) -> dict[str, list[dict[str, Any]]]:
+    return {**{a: [move(b)] for a, b in zip(statuses, statuses[1:], strict=False)}, statuses[-1]: []}
+
+
+ANY_STATUS = {a: [move(b) for b in PATH if b != a] for a in PATH}
+
+
 class FakeJira:
     def __init__(self) -> None:
+        self.workflows: dict[str, dict[str, list[dict[str, Any]]]] = {}  # per ticket; else WORKFLOW
+        self.down_after: int | None = None  # every call answers 500 once this many transitions were done
+        self.moves = 0
         self.issues: dict[str, dict[str, Any]] = {}
         self.versions: list[dict[str, Any]] = []
         self.log: list[tuple[str, str]] = []
@@ -36,8 +56,16 @@ class FakeJira:
         self.html = False
         self.pad = 0
 
-    def add(self, key: str, status: str, summary: str = "does a thing") -> None:
-        self.issues[key] = {"key": key, "fields": {"summary": summary, "status": {"name": status}, "fixVersions": []}}
+    def add(self, key: str, status: str, summary: str = "does a thing", workflow: dict[str, list[dict[str, Any]]] | None = None) -> None:
+        self.issues[key] = {"key": key, "fields": {"summary": summary, "status": self._status(status), "fixVersions": []}}
+        self.workflows[key] = workflow or WORKFLOW
+
+    def status(self, key: str) -> str:
+        return self.issues[key]["fields"]["status"]["name"]
+
+    @staticmethod
+    def _status(name: str) -> dict[str, str]:
+        return {"name": name, "id": STATUS_IDS.get(name, "")}
 
     def writes(self) -> list[tuple[str, str]]:
         return [(m, p) for m, p in self.log if m != "GET"]
@@ -46,6 +74,8 @@ class FakeJira:
         self.log.append((method, path.split("?")[0]))
         if self.reject_auth:
             return 401, {"errorMessages": ["unauthorized" + "x" * self.pad]}
+        if self.down_after is not None and self.moves >= self.down_after:
+            return 500, {"errorMessages": ["Jira is unavailable"]}
         if m := re.fullmatch(r"/rest/api/3/issue/([A-Z0-9-]+)", path.split("?")[0]):
             issue = self.issues.get(m[1])
             if issue is None:
@@ -55,13 +85,16 @@ class FakeJira:
                     issue["fields"]["fixVersions"].append({"name": op["add"]["name"]})
                 return 204, None
             return 200, issue
-        if m := re.fullmatch(r"/rest/api/3/issue/([A-Z0-9-]+)/transitions", path):
-            issue = self.issues[m[1]]
+        if m := re.fullmatch(r"/rest/api/3/issue/([A-Z0-9-]+)/transitions", path.split("?")[0]):
+            offered = self.workflows[m[1]][self.status(m[1])]
             if method == "POST":
-                moved = next(t for t in WORKFLOW[issue["fields"]["status"]["name"]] if t["id"] == body["transition"]["id"])
-                issue["fields"]["status"]["name"] = moved["to"]["name"]
+                moved = next(t for t in offered if t["id"] == body["transition"]["id"])
+                self.issues[m[1]]["fields"]["status"] = self._status(moved.get("lands") or moved["to"]["name"])
+                self.moves += 1
                 return 204, None
-            return 200, {"transitions": WORKFLOW[issue["fields"]["status"]["name"]]}
+            if "expand=transitions.fields" not in path:  # as Jira: no `fields` unless asked
+                offered = [{k: v for k, v in t.items() if k != "fields"} for t in offered]
+            return 200, {"transitions": offered}
         if path == "/rest/api/3/project/ABC/versions":
             return 200, self.versions
         if path == "/rest/api/3/version" and method == "POST":
@@ -310,3 +343,176 @@ def test_token_echo_cut_by_the_error_length_limit_is_still_redacted(jira: FakeJi
         jira.pad = pad
         text = json.dumps(jc.run(req(tmp_path, answers={"issues": ["ABC-1"]})))
         assert b64[:16] not in text, pad
+
+
+def walk_req(repo_root: Path, keys: list[str], mode: str = "fv", prior: dict[str, Any] | None = None, **config: Any) -> dict[str, Any]:
+    version = "1.0.0" if mode == "fv" else "1.0.0-rc1"
+    config = {"project_key": "ABC", "status_path": PATH, "rc_status": "In Test", **config}
+    return req(repo_root, mode=mode, version=version, answers={"issues": keys}, config=config, prior=prior or {})
+
+
+def deployed(status: str = "ok", job: str = "SUCCESS", environment: str = "qa", name: str = "platform-deploy") -> dict[str, Any]:
+    return {name: {"status": status, "result": {"status": job, "environment": environment}, "error": None, "job_id": None}}
+
+
+def by_key(result: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    return {i["key"]: i for i in result["issues"]}
+
+
+def test_linear_workflow_is_walked_status_by_status_and_released_after_the_last_ticket(jira: FakeJira, tmp_path: Path) -> None:
+    jira.add("ABC-1", "To Do", workflow=linear(*PATH))
+    jira.add("ABC-2", "In Review", workflow=linear(*PATH))
+    request = walk_req(tmp_path, ["ABC-1", "ABC-2"])
+    del request["config"]["rc_status"]
+    result = run_ok(jc.run(request))
+
+    assert result["ok"] and result["released"]
+    first = by_key(result)["ABC-1"]
+    assert (first["status"], first["from"], first["to"]) == ("delivered", "To Do", "Done")
+    assert first["steps"] == ["In Progress", "In Review", "In Test", "Done"]
+    assert by_key(result)["ABC-2"]["steps"] == ["In Test", "Done"]
+    assert jira.writes()[-1] == ("PUT", "/rest/api/3/version/100")
+
+
+def test_linear_status_path_replaces_the_transition_question(jira: FakeJira, repo: Path) -> None:
+    jira.add("ABC-2", "To Do", workflow=linear(*PATH))
+    config = {"project_key": "ABC", "status_path": PATH, "rc_status": "In Test"}
+    final = parse_questions(jc.questions({**req(repo, version="1.1.0"), "config": config}))
+    rc = parse_questions(jc.questions({**req(repo, mode="rc", version="1.1.0-rc1"), "config": config}))
+
+    assert [q.id for q in final.items] == ["issues"]
+    assert "moved to 'In Test'" in rc.items[0].prompt  # ticking a ticket on an RC now writes to it
+
+
+@pytest.mark.parametrize(
+    ("workflow", "steps"),
+    [(linear("To Do", "In Progress", "Done"), ["In Progress", "Done"]), (ANY_STATUS, ["Done"])],
+    ids=["missing-statuses", "any-status"],
+)
+def test_short_workflow_reaches_the_last_status(jira: FakeJira, tmp_path: Path, workflow: dict[str, Any], steps: list[str]) -> None:
+    jira.add("ABC-1", "To Do", workflow=workflow)
+    result = run_ok(jc.run(walk_req(tmp_path, ["ABC-1"])))
+
+    assert result["released"] and by_key(result)["ABC-1"]["steps"] == steps
+
+
+def test_rc_cap_stops_at_rc_status_even_when_the_only_way_forward_is_past_it(jira: FakeJira, tmp_path: Path) -> None:
+    jira.add("ABC-1", "To Do", workflow=linear(*PATH))
+    jira.add("ABC-2", "In Progress", workflow=linear("To Do", "In Progress", "Done"))
+    result = run_ok(jc.run(walk_req(tmp_path, ["ABC-1", "ABC-2"], mode="rc", prior=deployed())))
+
+    assert result["ok"] and not result["released"] and jira.versions == []
+    assert by_key(result)["ABC-1"]["steps"] == ["In Progress", "In Review", "In Test"]
+    short = by_key(result)["ABC-2"]
+    assert (short["status"], short["to"], jira.status("ABC-2")) == ("warned", "In Progress", "In Progress")
+    assert ("POST", "/rest/api/3/issue/ABC-2/transitions") not in jira.writes()
+
+
+@pytest.mark.parametrize(
+    "prior",
+    [{}, deployed(status="failed", job="FAILURE"), deployed(status="skipped"), deployed(job="ABORTED"), deployed(environment="dev")],
+    ids=["absent", "failed", "skipped", "not-success", "other-environment"],
+)
+def test_rc_gate_closed_writes_nothing_and_says_why(jira: FakeJira, tmp_path: Path, prior: dict[str, Any]) -> None:
+    jira.add("ABC-1", "To Do", workflow=linear(*PATH))
+    result = run_ok(jc.run(walk_req(tmp_path, ["ABC-1"], mode="rc", prior=prior, rc_environment="qa")))
+
+    assert result["ok"] and "platform-deploy" in result["reason"] and jira.writes() == []
+
+
+@pytest.mark.parametrize(
+    ("prior", "config"),
+    [(deployed(), {"rc_environment": "qa"}), (deployed(name="other-deploy"), {"deploy_connector": "other-deploy"}), ({}, {"deploy_connector": ""})],
+    ids=["deployed", "other-connector", "no-gate"],
+)
+def test_rc_gate_open_moves_the_tickets(jira: FakeJira, tmp_path: Path, prior: dict[str, Any], config: dict[str, Any]) -> None:
+    jira.add("ABC-1", "To Do", workflow=linear(*PATH))
+    run_ok(jc.run(walk_req(tmp_path, ["ABC-1"], mode="rc", prior=prior, **config)))
+
+    assert jira.status("ABC-1") == "In Test"
+
+
+def test_ticket_past_the_goal_is_left_alone_and_never_moved_backwards(jira: FakeJira, tmp_path: Path) -> None:
+    jira.add("ABC-1", "Done", workflow=ANY_STATUS)  # past rc_status
+    jira.add("ABC-2", "In Review", workflow={"In Review": [move("To Do"), move("In Progress")]})
+    result = run_ok(jc.run(walk_req(tmp_path, ["ABC-1", "ABC-2"], mode="rc", prior=deployed())))
+
+    assert {k: i["status"] for k, i in by_key(result).items()} == {"ABC-1": "already", "ABC-2": "warned"}
+    assert jira.writes() == []
+
+
+def test_step_that_lands_backwards_stops_the_walk(jira: FakeJira, tmp_path: Path) -> None:
+    jira.add("ABC-1", "In Progress", workflow={"In Progress": [move("In Review", lands="To Do")], "To Do": [move("In Progress")]})
+    result = run_ok(jc.run(walk_req(tmp_path, ["ABC-1"])))
+
+    assert not result["released"] and "left the ticket in 'To Do'" in by_key(result)["ABC-1"]["reason"]
+    assert jira.moves == 1
+
+
+def test_statuses_match_by_id_and_by_name_in_any_case(jira: FakeJira, tmp_path: Path) -> None:
+    jira.add("ABC-1", "To Do", workflow=linear(*PATH))
+    result = run_ok(jc.run(walk_req(tmp_path, ["ABC-1"], status_path=["1", "in progress", "IN REVIEW", "4", "done"], rc_status="Done")))
+
+    assert result["released"] and by_key(result)["ABC-1"]["steps"] == PATH[1:]
+
+
+def test_required_field_without_default_stops_the_ticket_and_a_rerun_finishes_from_the_middle(jira: FakeJira, tmp_path: Path) -> None:
+    workflow = linear(*PATH)
+    workflow["In Progress"] = [move("In Review", {"priority": {"required": True, "hasDefaultValue": True, "name": "Priority"}})]
+    workflow["In Review"] = [move("In Test", {"resolution": {"required": True, "hasDefaultValue": False, "name": "Resolution"}})]
+    jira.add("ABC-1", "To Do", workflow=workflow)
+    jira.add("ABC-2", "To Do", workflow=linear(*PATH))
+
+    rc = run_ok(jc.run(walk_req(tmp_path, ["ABC-1"], mode="rc", prior=deployed())))
+    first = run_ok(jc.run(walk_req(tmp_path, ["ABC-1", "ABC-2"])))
+
+    assert rc["ok"] and by_key(rc)["ABC-1"]["status"] == "warned" and "Resolution" in by_key(rc)["ABC-1"]["reason"]
+    assert not first["ok"] and not first["released"] and [v["released"] for v in jira.versions] == [False]
+    stuck = by_key(first)["ABC-1"]
+    assert (stuck["status"], stuck["to"]) == ("failed", "In Review") and "Resolution" in stuck["reason"]
+    assert by_key(first)["ABC-2"]["status"] == "delivered"  # one ticket failing doesn't stop the others
+
+    workflow["In Review"] = [move("In Test")]  # fixed in Jira
+    second = run_ok(jc.run(walk_req(tmp_path, ["ABC-1", "ABC-2"])))
+
+    assert second["released"] and by_key(second)["ABC-1"]["steps"] == ["In Test", "Done"]
+
+
+@pytest.mark.parametrize(
+    "config",
+    [
+        {"status_path": "To Do, Done", "rc_status": ""},
+        {"status_path": [], "rc_status": ""},
+        {"status_path": ["To Do", ""], "rc_status": ""},
+        {"status_path": None, "rc_status": "In Test"},
+        {"rc_status": "Blocked"},
+    ],
+    ids=["not-a-list", "empty", "empty-entry", "rc-status-alone", "rc-status-not-in-path"],
+)
+def test_invalid_path_gives_the_fixing_command_skips_an_rc_and_blocks_a_final(jira: FakeJira, tmp_path: Path, config: dict[str, Any]) -> None:
+    jira.add("ABC-1", "To Do", workflow=linear(*PATH))
+    for mode, blocked in (("rc", False), ("fv", True)):
+        request = walk_req(tmp_path, ["ABC-1"], mode=mode, prior=deployed(), **config)
+        asked = parse_questions(jc.questions(request))
+        ran = run_ok(jc.run(request))
+
+        assert not asked.applies and asked.blocked is blocked and "release edit config set jira" in (asked.reason or "")
+        assert ran["ok"] is not blocked
+        assert "release edit config set jira" in (ran["error"] if blocked else ran["reason"])
+    assert jira.writes() == []
+
+
+def test_unavailable_jira_mid_walk_fails_a_final_resumably_and_only_warns_an_rc(jira: FakeJira, tmp_path: Path) -> None:
+    jira.add("ABC-1", "To Do", workflow=linear(*PATH))
+    jira.add("ABC-2", "To Do", workflow=linear(*PATH))
+    jira.down_after = 1
+    first = run_ok(jc.run(walk_req(tmp_path, ["ABC-1", "ABC-2"])))
+    rc = run_ok(jc.run(walk_req(tmp_path, ["ABC-1", "ABC-2"], mode="rc", prior=deployed())))
+
+    assert not first["ok"] and not first["released"] and "HTTP 500" in first["error"]
+    assert rc["ok"] and [i["status"] for i in rc["issues"]] == ["warned", "warned"]
+
+    jira.down_after = None
+    second = run_ok(jc.run(walk_req(tmp_path, ["ABC-1", "ABC-2"])))
+
+    assert second["released"] and by_key(second)["ABC-1"]["steps"] == ["In Review", "In Test", "Done"]

@@ -210,12 +210,33 @@ Optional, built in: `release connector add jira` (it stops the chain when it fai
 
 Setup, once per machine: `release connector add jira` asks for the site (`https://your-site.atlassian.net`; plain `http` only on localhost) and the email of your Jira account, saves them as `base_url` and `email` under `[jira]` in `~/.config/release/release.toml`, and tells you to store the API token with `release secret set jira-token` (it never asks for the token itself). It asks only for what is missing, so running it again completes a partial setup; with `--defaults` it asks nothing and prints what is missing. Without them an RC skips the connector and says so; a final stops the chain before the deploy.
 
-The tickets are the keys (`ABC-123`) found in the commits since the previous tag (for a final, since the previous final), the same range as `release notes`. They are shown as a checklist with their summary and status: every key of the project is ticked, other projects' keys are listed unticked. Enter accepts, `2 5` toggles, `+ABC-9` adds, `-ABC-9` removes. The first time in a project it also asks `project_key` and `delivered_transition` (the workflow transition to the delivered status, offered from what Jira allows) and saves them under `[connectors.jira]`; `qa_statuses` there (default `Code Review`, `Code Review Approved`) lists the statuses an RC expects.
+The tickets are the keys (`ABC-123`) found in the commits since the previous tag (for a final, since the previous final), the same range as `release notes`. They are shown as a checklist with their summary and status: every key of the project is ticked, other projects' keys are listed unticked. Enter accepts, `2 5` toggles, `+ABC-9` adds, `-ABC-9` removes. The first time in a project it also asks `project_key` and, unless a `status_path` is set (below), `delivered_transition` (the workflow transition to the delivered status, offered from what Jira allows), and saves them under `[connectors.jira]`; `qa_statuses` there (default `Code Review`, `Code Review Approved`) lists the statuses an RC expects.
 
-- **RC:** writes nothing and never blocks. Tickets whose status is not in `qa_statuses` are warned about.
-- **Final:** creates the Jira version if it is missing (an existing one is never renamed), sets it as fixVersion of every ticket, moves each ticket that is not yet delivered, then releases the version. No tickets, or a ticket that cannot be delivered, fails the connector: the version stays unreleased and the deploy does not run. Fix the ticket in Jira (or untick it) and run `release connectors run <tag> --from jira`; tickets already delivered are left alone.
+- **RC:** never blocks. Without `rc_status` (below) it writes nothing: tickets whose status is not in `qa_statuses` are warned about.
+- **Final:** creates the Jira version if it is missing (an existing one is never renamed), sets it as fixVersion of every ticket, moves each ticket that is not yet delivered (with `status_path`, to its last status), then releases the version. No tickets, or a ticket that cannot be delivered, fails the connector: the version stays unreleased and the deploy does not run. Fix the ticket in Jira (or untick it) and run `release connectors run <tag> --from jira`; tickets already delivered are left alone.
 
-The result passed on as `prior["jira"]` is `{"mode", "jira_version", "released", "url", "issues": [{"key", "summary", "from", "to", "status", "reason"}]}`, with `status` one of `delivered`, `already`, `failed`, `warned`, `ok`.
+### Status path
+
+When one transition is not enough, list the statuses a ticket goes through, in order, and optionally the one a release candidate moves it to:
+
+```bash
+release edit config set jira status_path '["To Do", "In Progress", "In Review", "In Test", "Done"]'
+```
+
+```bash
+release edit config set jira rc_status 'In Test'
+```
+
+A final then walks each ticket to the last status of the list and `delivered_transition` is not used (nor asked). An entry is a status name (any case) or a status id; use ids when Jira translates the names to each account's language. From the ticket's current status it takes, among the transitions Jira offers, the one whose target is furthest ahead in the list, and repeats until the ticket is there. So a ticket whose workflow lacks some of the middle statuses skips them. It never moves a ticket backwards, and one already at or past the goal is left alone. A status that is not in the list counts as before its first entry, so a ticket in one (blocked, cancelled) is moved too if Jira offers the transition: untick it if it must stay.
+
+A ticket with no transition towards the goal, or whose transition requires a field without a default, is left where it got to: on a final it fails the connector (the version stays unreleased), on an RC it is a warning. Running the connector again continues from there. A `status_path` that is not a list of statuses, or an `rc_status` that is not in it, skips an RC and stops a final, with the command that fixes it.
+
+With `rc_status`, an RC moves the ticked tickets up to it, and only after the deploy connector earlier in the chain ended `SUCCESS`; so `jira` has to run after the deploy on that RC, or nothing moves and the result says why in `reason`. Settings under `[connectors.jira]`:
+
+- `deploy_connector`: the deploy to wait for (default `platform-deploy`). Set it to `''` to move the tickets with no deploy to wait for.
+- `rc_environment`: when set, that deploy must also have gone to this environment.
+
+The result passed on as `prior["jira"]` is `{"mode", "jira_version", "released", "url", "issues": [{"key", "summary", "from", "to", "status", "reason", "steps"}]}`, with `status` one of `delivered`, `already`, `failed`, `warned`, `ok`, and `steps` the statuses a ticket was walked through with `status_path`.
 
 ## slack-notify
 
