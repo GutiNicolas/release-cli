@@ -255,6 +255,8 @@ def _walk(jira: Jira, key: str, path: list[str], goal: int, version: str | None 
             steps.append(str(status.get("name") or ""))
     except JiraError as exc:
         return entry("failed", str(exc))
+    except (AttributeError, TypeError, KeyError):
+        return entry("failed", "unexpected answer from Jira")
     return entry("delivered" if steps else "already")
 
 

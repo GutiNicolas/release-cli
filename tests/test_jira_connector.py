@@ -462,6 +462,14 @@ def test_ticket_past_the_goal_is_left_alone_and_never_moved_backwards(jira: Fake
     assert jira.writes() == []
 
 
+@pytest.mark.parametrize("malformed", [{"fields": [{"required": True}]}, {"fields": {"summary": "required"}}], ids=["fields-is-a-list", "field-is-a-string"])
+def test_malformed_jira_answer_fails_the_ticket_and_an_rc_only_warns(jira: FakeJira, tmp_path: Path, malformed: dict[str, Any]) -> None:
+    jira.add("ABC-1", "To Do", workflow={"To Do": [{**move("In Test"), **malformed}]})
+    result = run_ok(jc.run(walk_req(tmp_path, ["ABC-1"], mode="rc", prior=deployed())))
+
+    assert by_key(result)["ABC-1"]["status"] == "warned" and "unexpected answer from Jira" in by_key(result)["ABC-1"]["reason"]
+
+
 @pytest.mark.parametrize("mode", ["fv", "rc"])
 def test_ticket_in_a_done_status_outside_the_path_is_left_alone(jira: FakeJira, tmp_path: Path, mode: str) -> None:
     jira.add("ABC-1", "Cancelled", workflow={"Cancelled": [move("To Do"), move("Done")]}, category="done")
