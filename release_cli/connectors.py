@@ -750,11 +750,21 @@ def state_path(repo: str, tag: str) -> Path:
 
 def run_dir_path(repo: str, tag: str) -> Path:
     """Where the connectors of one run may leave files (full logs); `release undo` deletes it."""
-    return runs_dir().absolute() / repo / tag
+    if repo in ("", ".", "..") or "/" in repo or "\\" in repo:
+        raise ValueError(f"repo name {repo!r} cannot name a run folder")
+    base = runs_dir().absolute()
+    path = base / repo / tag
+    if not path.resolve().is_relative_to(base.resolve()):
+        raise ValueError(f"run folder {path} is outside {base}")
+    return path
 
 
 def _make_run_dir(repo: str, tag: str, alert: Callable[[str], None]) -> str | None:
-    path = run_dir_path(repo, tag)
+    try:
+        path = run_dir_path(repo, tag)
+    except ValueError as exc:
+        alert(f"warning: cannot create a run folder ({exc}); connectors get no run_dir")
+        return None
     try:
         path.mkdir(parents=True, exist_ok=True)
         path.chmod(0o700)  # mkdir's mode is cut by the umask and ignored when the folder exists

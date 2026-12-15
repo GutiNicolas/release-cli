@@ -105,3 +105,15 @@ def test_undo_run_dir_and_state_of_that_tag_only(repo) -> None:  # noqa: F811
     main(["undo", "1.5.0-rc0", "--force"])
     assert not undone.exists() and not connectors.state_path("example-app", "1.5.0-rc0").exists()
     assert (kept / "build.log").is_file() and connectors.state_path("example-app", "1.5.0-rc1").is_file()
+
+
+def test_undo_never_deletes_outside_the_runs_folder_when_the_remote_ends_in_dotdot(repo, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:  # noqa: F811
+    install_fakes(("build", "echo"))
+    main(["-rc", "--defaults"])
+    outside = connectors.data_dir() / "1.5.0-rc0"
+    outside.mkdir(parents=True)
+    (outside / "keep.txt").write_text("mine", encoding="utf-8")
+    monkeypatch.setattr(connectors, "repo_name", lambda remote, root: "..")  # what a remote ending in /.. gives
+    main(["undo", "1.5.0-rc0", "--force"])
+    assert (outside / "keep.txt").is_file()
+    assert "Traceback" not in capsys.readouterr().err

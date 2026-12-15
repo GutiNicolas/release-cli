@@ -449,6 +449,14 @@ def test_run_dir_is_a_private_folder_given_only_to_a_real_run(project: Path) -> 
     assert folder.is_absolute() and mode_of(str(folder)) == 0o700
 
 
+@pytest.mark.parametrize("repo", ["..", ".", "", "a/b", "a\\b"])
+def test_run_dir_refuses_a_repo_name_that_leaves_the_runs_folder(repo: str, capsys: pytest.CaptureFixture[str]) -> None:
+    with pytest.raises(ValueError):
+        connectors.run_dir_path(repo, "1.5.0-rc0")
+    assert connectors._make_run_dir(repo, "1.5.0-rc0", print) is None
+    assert "cannot create" in capsys.readouterr().out
+
+
 def test_run_dir_unwritable_warns_and_the_connector_still_runs(project: Path, capsys: pytest.CaptureFixture[str]) -> None:
     install_fakes(("a", "echo"))
     folder = connectors.run_dir_path(project.name, "1.5.0-rc0")

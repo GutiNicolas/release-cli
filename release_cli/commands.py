@@ -719,10 +719,14 @@ def undo(cwd: Path, tag: str, *, force: bool, ask: prompts.Ask = input) -> None:
     if cursor_review.cancel(repo, primary):
         info("cancelled the pending cursor-review")
     cx.state_path(repo, primary).unlink(missing_ok=True)
-    logs = cx.run_dir_path(repo, primary)
-    shutil.rmtree(logs, ignore_errors=True)
-    if logs.exists():
-        warn(f"could not delete {logs}; remove it yourself")
+    try:
+        logs = cx.run_dir_path(repo, primary)
+    except ValueError as exc:
+        warn(f"not deleting the run folder: {exc}")
+    else:
+        shutil.rmtree(logs, ignore_errors=True)
+        if logs.exists():
+            warn(f"could not delete {logs}; remove it yourself")
     info(f"deleted the tags of {version}. if a GitHub Release or a deploy was made from it, remove that too (e.g. gh release delete {primary})")
 
 
