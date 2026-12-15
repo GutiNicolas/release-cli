@@ -140,11 +140,14 @@ def jira_version_name(req: dict[str, Any]) -> str:
 
 
 def commit_keys(req: dict[str, Any]) -> list[str]:
-    """Ticket keys in the commits this version ships (same range as `release notes`), sorted."""
+    """Ticket keys in the commits since the previous final, sorted. An RC looks back to the last final too, not to
+    the previous RC: a ticket's commits nearly always ship in the series' first RC, and a later RC must still move
+    it when that first one did not (deploy failed or declined, jira not set up yet). Repeating is safe: the walk
+    leaves a ticket at or past its goal alone."""
     root = Path(req["repo_root"])
     tag = tag_of(req)
     tagged = subprocess.run(["git", "rev-parse", "-q", "--verify", f"refs/tags/{tag}"], cwd=root, capture_output=True, check=False)
-    _prev, rng = github_release.commit_range(root, tag, end=None if tagged.returncode == 0 else "HEAD", scheme=scheme_of(req))
+    _prev, rng = github_release.commit_range(root, tag, end=None if tagged.returncode == 0 else "HEAD", scheme=scheme_of(req), since_final=True)
     keys = set(KEY_RE.findall(github_release.git_log(root, rng, "%B", merges=True)))
     return sorted(keys, key=lambda k: (k.rsplit("-", 1)[0], int(k.rsplit("-", 1)[1])))
 
