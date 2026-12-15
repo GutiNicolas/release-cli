@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import os
 import select
+import signal
 import struct
 import subprocess
 import time
@@ -35,11 +36,13 @@ def run_pty(
     stdin: bytes = b"",
     rows: int = ROWS,
     cols: int = COLS,
-    timeout: float = 60.0,
+    timeout: float = 30.0,
 ) -> tuple[bytes, int]:
     """Run `argv` with a fixed window and a fixed locale; `env` is added to `FIXED_ENV` and wins over it.
 
     `stdin` is typed into the terminal right after the start (a newline is not added). Returns (bytes, exit code).
+    A run that is not over after `timeout` seconds fails loudly (TimeoutError with what it had printed) and its whole
+    process group is killed, so a stray child cannot keep the terminal open and hang the caller.
     """
     master, slave = pty.openpty()
     fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
@@ -62,7 +65,7 @@ def run_pty(
         while True:
             left = deadline - time.monotonic()
             if left <= 0:
-                proc.kill()
+                kill_group(proc)
                 raise TimeoutError(f"{argv[0]} did not finish in {timeout}s; so far: {bytes(out)[-300:]!r}")
             ready, _, _ = select.select([master], [], [], min(left, 0.5))
             if not ready:
@@ -77,9 +80,22 @@ def run_pty(
                 break
             out += chunk
         code = proc.wait(timeout=max(1.0, deadline - time.monotonic()))
+    except subprocess.TimeoutExpired as exc:
+        kill_group(proc)
+        raise TimeoutError(f"{argv[0]} closed the terminal but did not exit in {timeout}s") from exc
     finally:
-        if proc.poll() is None:
-            proc.kill()
-            proc.wait()
+        kill_group(proc)
         os.close(master)
     return bytes(out).replace(b"\r\n", b"\n"), code
+
+
+def kill_group(proc: subprocess.Popen[bytes]) -> None:
+    """SIGKILL the child's process group (the child leads its own session) and reap the child."""
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        pass
+    try:
+        proc.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        pass

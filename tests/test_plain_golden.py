@@ -14,6 +14,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import signal
 import subprocess
 import sys
 from collections.abc import Callable
@@ -24,7 +25,7 @@ import pytest
 
 from release_cli import connectors
 from tests.conftest import write_config
-from tests.pty_run import run_pty
+from tests.pty_run import kill_group, run_pty
 
 GOLDEN = Path(__file__).parent / "golden" / "plain"
 FAKE = str(Path(__file__).parent / "fixtures" / "fake_connector.py")
@@ -96,6 +97,20 @@ SCENARIOS = [
 ]
 
 
+@pytest.fixture(autouse=True)
+def _hard_timeout() -> object:
+    """Whatever blocks (a child, a terminal, git), the scenario fails with a traceback instead of hanging the job."""
+
+    def boom(_sig: int, _frame: object) -> None:
+        raise TimeoutError("a golden scenario did not finish in 100 s")
+
+    previous = signal.signal(signal.SIGALRM, boom)
+    signal.alarm(100)
+    yield
+    signal.alarm(0)
+    signal.signal(signal.SIGALRM, previous)
+
+
 def git(cwd: Path, *args: str) -> str:
     return subprocess.run(["git", *args], cwd=cwd, check=True, capture_output=True, text=True).stdout.strip()
 
@@ -153,8 +168,14 @@ def execute(step: Step, work: Path) -> tuple[bytes, bytes, int]:
     if step.pty:
         out, code = run_pty(argv, cwd=work, env=env, stdin=step.stdin.encode())
         return out, b"", code
-    proc = subprocess.run(argv, cwd=work, env=env, input=step.stdin.encode(), capture_output=True, timeout=60)
-    return proc.stdout, proc.stderr, proc.returncode
+    # own session, so a timeout kills the connectors too (they hold the pipes open, and communicate() would wait for them)
+    proc = subprocess.Popen(argv, cwd=work, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
+    try:
+        out, err = proc.communicate(step.stdin.encode(), timeout=30)
+    except subprocess.TimeoutExpired as exc:
+        kill_group(proc)
+        raise TimeoutError(f"{' '.join(step.args)} did not finish in 30 s") from exc
+    return out, err, proc.returncode
 
 
 def normaliser(work: Path, home: Path) -> Callable[[str], str]:
