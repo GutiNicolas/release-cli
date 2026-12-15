@@ -12,6 +12,7 @@ from typing import Any
 
 import pytest
 
+from release_cli import live
 from release_cli.connectors import Outcome
 from release_cli.live_view import LiveView
 from release_cli.view import PlainView, choose
@@ -39,6 +40,11 @@ def shown(out: FakeStream) -> list[str]:
     return Screen(SGR.sub("", out.getvalue())).visible()
 
 
+def finish(view: LiveView) -> None:
+    """End the block without the closing, which has its own tests."""
+    view._event(view._commit, lambda: None)
+
+
 def ok(**result: Any) -> Outcome:
     return Outcome(status="ok", result=result)
 
@@ -60,7 +66,7 @@ def test_done_row_is_one_quiet_line_without_its_stages() -> None:
     view.connector_progress("demo-build", {"text": "build #23", "stages": [{"name": "Build", "status": "ok"}, {"name": "Deploy", "status": "running"}]})
     clock.t += 122
     view.connector_done("demo-build", ok())
-    view.chain_finished(True)
+    finish(view)
     assert shown(out) == ["✓ demo-build  2m02s  build #23"]
 
 
@@ -98,7 +104,7 @@ def test_skipped_connectors_are_grouped_by_reason_after_the_rows() -> None:
     view.connector_skipped("slack", None)
     view.connector_started("demo-build", None)
     view.connector_done("demo-build", ok())
-    view.chain_finished(True)
+    finish(view)
     lines = shown(out)
     assert lines[0].startswith("✓ demo-build")
     assert lines[1:] == ["– skipped  go-build, sign, homebrew-tap (no go.mod)", "– skipped  slack"]
@@ -109,7 +115,7 @@ def test_status_skipped_in_the_result_shows_a_dash_and_joins_the_skips() -> None
     view.connector_started("demo-publish", None)
     view.connector_done("demo-publish", ok(status="SKIPPED", reason="nothing to publish"))
     view.connector_skipped("sign", "nothing to publish")
-    view.chain_finished(True)
+    finish(view)
     assert shown(out) == ["– skipped  sign, demo-publish (nothing to publish)"]
 
 
@@ -118,7 +124,7 @@ def test_github_release_done_row_shows_its_url() -> None:
     view.connector_started("github-release", None)
     view.connector_line("github-release", "creating release\n")
     view.connector_done("github-release", ok(url="https://example.com/releases/1.5.0"))
-    view.chain_finished(True)
+    finish(view)
     assert shown(out)[0].endswith("github-release  0s  https://example.com/releases/1.5.0")
 
 
@@ -155,7 +161,7 @@ def test_warning_lines_stay_under_their_row_in_yellow_after_the_connector_ends()
     view.connector_started("demo-build", None)
     view.connector_line("demo-build", "warning: cache is cold\n")
     view.connector_done("demo-build", ok())
-    view.chain_finished(True)
+    finish(view)
     assert shown(out)[1].strip() == "warning: cache is cold"
     assert "\x1b[33m    warning: cache is cold" in out.getvalue()
 
@@ -224,7 +230,7 @@ def test_fallback_a_render_error_switches_the_rest_of_the_run_to_plain_with_one_
     view.connector_started("demo-deploy", None)
     view.connector_line("demo-deploy", "uploading\n")
     view.connector_done("demo-deploy", ok())
-    view.chain_finished(True)
+    finish(view)
     view.close()
     printed = capsys.readouterr()
     assert printed.out.splitlines() == ["running demo-deploy", "demo-deploy: ok"]  # demo-build was drawn, then the view went off
@@ -249,7 +255,7 @@ def test_fallback_the_ticker_thread_failing_also_ends_in_plain_text(capsys: pyte
     while view._block is not None and view._block.error is None and time.monotonic() < deadline:
         time.sleep(0.01)
     view.connector_done("demo-build", ok())
-    view.chain_finished(True)
+    finish(view)
     view.close()
     assert "demo-build: ok" in capsys.readouterr().out
 
@@ -271,10 +277,6 @@ def test_choose_returns_a_live_view_only_for_a_terminal_that_allows_it() -> None
 
 pty_run = pytest.importorskip("tests.pty_run")
 from tests.test_plain_golden import RC, Step, _hard_timeout, execute, install, run_env, work  # noqa: E402,F401  (fixtures and helpers)
-
-
-def last_escape(raw: str) -> str:
-    return re.findall(r"\x1b\[[0-9;?]*[A-Za-z]", raw)[-1]
 
 
 def prepare(work: Path, chain: list[tuple[str, str]], flags: dict[str, dict[str, object]] | None = None) -> None:  # noqa: F811
@@ -301,8 +303,10 @@ def test_pty_smoke_live_block_progress_asked_clean_end_exit_0(work: Path) -> Non
     assert any(ln.startswith("✓ demo-deploy") for ln in rows)
     asked = {r["connector"]: r.get("progress") for r in (c["request"] for c in run_requests(work) if c["action"] == "run")}
     assert asked == {"demo-build": True, "demo-deploy": True}
-    assert last_escape(raw) == "\x1b[?25h"
+    assert raw.rfind("\x1b[?25h") > raw.rfind("\x1b[?25l")  # the cursor is shown again once the block ends
     assert screen.cursor_visible
+    assert any(ln.startswith("✓ connectors finished in ") for ln in rows)
+    assert "  next  promote or cancel the deploy:" in rows and rows[-1].strip() == "release connectors run 1.5.0-rc0 --only demo-deploy"
 
 
 def test_pty_interrupt_ctrl_c_leaves_a_clean_line_and_the_plain_exit_code(work: Path) -> None:  # noqa: F811
@@ -320,3 +324,147 @@ def test_pty_interrupt_ctrl_c_leaves_a_clean_line_and_the_plain_exit_code(work: 
 
 def _env(root: Path) -> dict[str, str]:
     return run_env(root, {})
+
+
+# ---------- header, pushed, hooks, questions, review, closing ----------
+
+FIELDS = [
+    ("TOOL", "maven"),
+    ("CURRENT VERSION", "1.5.0-rc2"),
+    ("PROJECT ARTIFACT", "example-service"),
+    ("RELEASE VERSION", "1.5.0"),
+    ("NEXT SNAPSHOT", "1.5.1-rc0"),
+    ("TAGS", "example-service-1.5.0"),
+]
+
+
+def test_header_is_one_line_with_the_details_dim_under_it_and_cut_to_the_width() -> None:
+    view, out, _ = make()
+    view.header(dry_run=False, fields=FIELDS, hooks=[("before", "mvn test")])
+    assert shown(out) == [
+        "example-service  1.5.0-rc2 → 1.5.0   maven",
+        "  next 1.5.1-rc0 · tags example-service-1.5.0 · hook before: mvn test",
+    ]
+    narrow, nout, _ = make(width=30)
+    narrow.header(dry_run=False, fields=FIELDS, hooks=[])
+    assert all(live.display_width(ln) <= 30 for ln in shown(nout)) and shown(nout)[1].endswith("…")
+
+
+def test_pushed_line_appears_only_when_the_push_is_reported() -> None:
+    view, out, _ = make()
+    view.header(dry_run=False, fields=FIELDS, hooks=[])
+    assert not any("pushed" in ln for ln in shown(out))
+    view.pushed("1.5.0", ["example-service-1.5.0"])
+    assert "✓ pushed  1.5.0" in shown(out)
+
+
+def test_questions_have_the_connector_name_once_as_a_heading_with_prompts_indented() -> None:
+    view, out, _ = make()
+    view.questions_for("demo-deploy", None)
+    assert shown(out) == ["demo-deploy"]
+    assert view.question_label("demo-deploy", "Where to deploy") == "  Where to deploy"
+    view.questions_for("demo-build", "job-9")
+    assert shown(out)[1] == "demo-build  (resuming job job-9)"
+
+
+def test_review_lists_caution_answers_first_in_bold_yellow_and_labels_by_question_id() -> None:
+    from release_cli.view import ReviewRow
+
+    view, out, _ = make()
+    rows = [ReviewRow("skip_checks", "Skip the checks?", "no"), ReviewRow("target", "Where to deploy", "live", True), ReviewRow("mode", "Mode", "careful")]
+    view.review("1.5.0", {"demo-deploy": rows, "demo-notify": []})
+    assert shown(out) == [
+        "REVIEW final 1.5.0: nothing has run yet",
+        "  demo-deploy",
+        "    target  live",
+        "    skip checks  no",
+        "    mode  careful",
+        "  demo-notify",
+        "    (no questions)",
+    ]
+    raw = out.getvalue()
+    assert "\x1b[1;33m    target  live" in raw and "\x1b[2m    skip checks  no" in raw
+
+
+def test_review_without_caution_keeps_the_plain_order_and_the_rc_closing_names_the_next_step() -> None:
+    from release_cli.view import ReviewRow
+
+    view, out, clock = make()
+    view.review("1.5.0", {"demo-deploy": [ReviewRow("b", "B", "1"), ReviewRow("a", "A", "2")]})
+    assert shown(out)[2:] == ["    b  1", "    a  2"]
+    view2, out2, clock2 = make()
+    view2.pushed("1.5.0-rc0", [])
+    view2.released("example-service", "1.5.0-rc0", None)
+    view2.connector_started("demo-build", None)
+    clock2.t += 401
+    view2.connector_done("demo-build", ok())
+    view2.chain_finished(True)
+    assert shown(out2)[-2:] == ["✓ 1.5.0-rc0 released in 6m41s", "  next  release -fv"]
+
+
+def test_closing_shows_each_connectors_next_and_a_final_with_none_has_no_next_line() -> None:
+    view, out, clock = make()
+    view.pushed("1.5.0", [])
+    view.released("example-service", "1.5.0", None)
+    view.connector_started("demo-deploy", None)
+    view.connector_done("demo-deploy", Outcome(status="ok", next=[{"text": "promote or cancel:", "command": "release connectors run 1.5.0 --only demo-deploy"}]))
+    view.chain_finished(True)
+    assert shown(out)[-3:] == ["✓ 1.5.0 released in 0s", "  next  promote or cancel:", "        release connectors run 1.5.0 --only demo-deploy"]
+    plain_final, pout, _ = make()
+    plain_final.released("example-service", "1.5.0", None)
+    plain_final.chain_finished(True)
+    assert not any("next" in ln for ln in shown(pout))
+
+
+def test_closing_failure_says_what_failed_once_with_the_resume_command(capsys: pytest.CaptureFixture[str]) -> None:
+    view, out, _ = make()
+    view.released("example-service", "1.5.0", None)
+    view.connector_started("demo-deploy", None)
+    failed(view, "demo-deploy", fail("deploy failed"))
+    view.chain_finished(False)
+    assert not any("released" in ln for ln in shown(out))  # no success closing after a failure
+    text = capsys.readouterr().out
+    assert text.count("deploy failed") == 1 and text.count("resume: release connectors run 1.5.0-rc0 --from x") == 1
+
+
+def test_hook_pauses_the_block_keeps_its_output_and_the_block_comes_back() -> None:
+    view, out, _ = make()
+    view.connector_started("demo-build", None)
+    view.hook_started("echo hi")
+    with view.paused():
+        assert Screen(SGR.sub("", out.getvalue())).visible()[-1].strip() == "running echo hi"  # the block is gone
+        out.write("hook output\n")
+    view._block.draw()
+    lines = shown(out)
+    assert lines[0] == "  running echo hi" and lines[1] == "hook output" and lines[2].endswith("demo-build  0s")
+    view.close()
+
+
+def test_pty_hook_runs_with_its_own_output_and_a_failing_hook_keeps_the_rollback_text_and_exit_code(work: Path) -> None:  # noqa: F811
+    from tests.conftest import write_config
+
+    write_config(work, hooks='[[hooks]]\nwhen = "before"\ncmd = "echo hook-says-hi; exit 3"\n')
+    install([("demo-build", "echo")], {})
+    argv = [sys.executable, "-m", "release_cli.cli", "-rc", "--defaults"]
+    out, code = pty_run.run_pty(argv, cwd=work, env=_env(work), timeout=60)
+    plain, plain_code = pty_run.run_pty(argv, cwd=work, env={**_env(work), "NO_COLOR": "1"}, timeout=60)
+    text, plain_text = SGR.sub("", out.decode()), plain.decode()
+    assert code == plain_code and code != 0
+    for got in (text, plain_text):
+        assert "hook-says-hi" in got
+        assert "command failed (3): echo hook-says-hi; exit 3 (rolled back; nothing was pushed to git)" in got
+    assert "example-app  1.5.0-rc0" not in plain_text  # the plain header is untouched
+
+
+def test_pty_final_with_caution_and_next_reviews_risky_first_confirms_with_y_and_prints_next(work: Path) -> None:  # noqa: F811
+    prepare(work, [("demo-deploy", "caution")])
+    out, code = pty_run.run_pty([sys.executable, "-m", "release_cli.cli", "-fv"], cwd=work, env=_env(work), stdin=b"\n\ny\n", timeout=60)
+    raw = out.decode("utf-8")
+    assert code == 0, raw[-500:]
+    lines = Screen(SGR.sub("", raw)).visible()
+    # the answers were typed ahead, so the prompts' lines have no echoed newline: the review follows the last prompt
+    review = next(i for i, ln in enumerate(lines) if ln.endswith("REVIEW final 1.5.0: nothing has run yet"))
+    assert [ln.strip() for ln in lines[review + 1 : review + 4]] == ["demo-deploy", "target  live", "mode  careful"]
+    assert any(ln.startswith("✓ 1.5.0 released in ") for ln in lines)
+    assert any(ln.startswith("  next  promote or cancel the deploy:") for ln in lines)
+    assert lines[-1].strip().endswith("--only demo-deploy")

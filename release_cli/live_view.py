@@ -12,21 +12,23 @@ changes an exit code.
 from __future__ import annotations
 
 import os
+import re
 import threading
 import time
 from collections import deque
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from typing import TYPE_CHECKING, Any, TextIO
 
 from release_cli import live
-from release_cli.view import PlainView
+from release_cli.view import PlainView, ReviewRow
 
 if TYPE_CHECKING:
     from release_cli.connectors import Outcome
 
 TAIL_SHOWN = 5  # last stderr lines kept under a failed row
 LOG_LINE = "    log  "
+RC_VERSION = re.compile(r"-rc\d+$")
 
 
 def _columns(stream: TextIO) -> int:
@@ -58,6 +60,10 @@ class LiveView:
         self._state = live.State()
         self._block: live.Block | None = None
         self._tails: dict[str, deque[str]] = {}
+        self._released: str | None = None  # the version `released()` announced; the closing is printed after the chain
+        self._started: float | None = None  # when the push (or the first connector) began: the closing's clock
+        self._closed = False
+        self._next: list[dict[str, str]] = []  # `next` items of the connectors that finished, for the closing
         self._off = False  # True once a drawing error switched the rest of the run to plain text
         self._guard = threading.RLock()
 
@@ -163,44 +169,86 @@ class LiveView:
     def stderr_line(self, msg: str) -> None:
         self._text(self._plain.stderr_line, msg)
 
-    # --- release, questions: plain text until the live layout of these events ------------------------------------------
+    # --- release ----------------------------------------------------------------------------------------------------
 
-    def header(self, **kw: Any) -> None:
-        self._text(self._plain.header, **kw)
+    def _say(self, lines: list[list[live.Seg]]) -> None:
+        """Static lines, fitted to the width, with the block paused around them."""
+
+        def write() -> None:
+            try:
+                self._write_lines(lines)
+            except Exception as exc:  # a dead terminal: the rest of the run is plain text
+                self._fallback(exc)
+
+        self._text(write)
+
+    def header(self, *, dry_run: bool, fields: Sequence[tuple[str, str]], hooks: Sequence[tuple[str, str]]) -> None:
+        if self._off:
+            return self._plain.header(dry_run=dry_run, fields=fields, hooks=hooks)
+        by = dict(fields)
+        title: list[live.Seg] = [
+            (by.get("PROJECT ARTIFACT", ""), "bold"),
+            (f"  {by.get('CURRENT VERSION', '')} → {by.get('RELEASE VERSION', '')}", ""),
+            (f"   {by.get('TOOL', '')}", "dim"),
+        ]
+        known = {"PROJECT ARTIFACT", "CURRENT VERSION", "RELEASE VERSION", "TOOL", "NEXT SNAPSHOT", "TAGS"}
+        more = [f"next {by['NEXT SNAPSHOT']}"] if "NEXT SNAPSHOT" in by else []
+        more += [f"tags {by['TAGS']}"] if "TAGS" in by else []
+        more += [f"{label.lower()} {value}" for label, value in fields if label not in known]
+        more += [f"hook {when}: {cmd}" for when, cmd in hooks]
+        lines = [title, [("  " + " · ".join(live.clean(m) for m in more), "dim")]]
+        self._say(lines)
 
     def hook_started(self, name: str) -> None:
-        self._text(self._plain.hook_started, name)
+        self._say([[(f"  running {live.clean(name)}", "dim")]])
 
     def hook_finished(self, name: str, ok: bool) -> None:
-        self._text(self._plain.hook_finished, name, ok)
+        pass  # a failing hook ends with the rollback text and exit code the release flow already gives
 
-    def pushed(self, version: str, tags: Any) -> None:
-        self._text(self._plain.pushed, version, tags)
+    def pushed(self, version: str, tags: Sequence[str]) -> None:
+        self._started = self._clock()
+        self._say([[("✓", "green"), (f" pushed  {live.clean(version)}", "")], []])
 
     def released(self, artifact: str, version: str, elapsed: float | None) -> None:
-        self._text(self._plain.released, artifact, version, elapsed)
+        self._released = version  # printed as the closing when the chain ends: the release is not over before that
 
     def release_failed(self, message: str, code: int = 1, **extra: Any) -> Any:
         self._commit_quietly()
         return self._plain.release_failed(message, code, **extra)
 
+    # --- questions ----------------------------------------------------------------------------------------------------
+
     def questions_for(self, connector: str, resuming_job: str | None) -> None:
-        self._text(self._plain.questions_for, connector, resuming_job)
+        resume = [(f"  (resuming job {live.clean(resuming_job)})", "dim")] if resuming_job else []
+        self._say([[(live.clean(connector), "bold"), *resume]])
 
     def question_label(self, connector: str, prompt: str) -> str:
-        return self._plain.question_label(connector, prompt)
+        return "  " + prompt if not self._off else self._plain.question_label(connector, prompt)
 
     def stored_answer_invalid(self, connector: str, question_id: str, stored: Any, error: str) -> None:
-        self._text(self._plain.stored_answer_invalid, connector, question_id, stored, error)
+        text = f"  stored {question_id} = {stored!r} is invalid ({error}); asking again"
+        self._say([[(live.clean(text), "dim")]])
 
-    def review(self, version: str, sections: Any) -> None:
-        self._text(self._plain.review, version, sections)
+    def review(self, version: str, sections: Mapping[str, Sequence[ReviewRow]]) -> None:
+        lines: list[list[live.Seg]] = [[(f"REVIEW final {live.clean(version)}", "bold"), (": nothing has run yet", "dim")]]
+        for name, rows in sections.items():
+            lines.append([("  " + live.clean(name), "bold")])
+            ordered = [r for r in rows if r.caution] + [r for r in rows if not r.caution]  # risky answers first
+            for row in ordered:
+                label = live.clean(row.id.replace("_", " "))
+                style = "bold+yellow" if row.caution else "dim"
+                lines.append([(f"    {label}  {live.clean(row.shown)}", style)])
+            if not rows:
+                lines.append([("    (no questions)", "dim")])
+        self._say(lines)
 
     # --- chain ----------------------------------------------------------------------------------------------------
 
     def connector_started(self, name: str, resuming_job: str | None) -> None:
         def go() -> None:
             self._tails[name] = deque(maxlen=TAIL_SHOWN)
+            if self._started is None:
+                self._started = self._clock()
             self._state.start(name, self._clock())
             if resuming_job:
                 self._state.set_detail(name, live.clean(f"resuming job {resuming_job}"))
@@ -237,6 +285,8 @@ class LiveView:
         def go() -> None:
             now = self._clock()
             result = outcome.result if isinstance(outcome.result, dict) else {}
+            if self._started is None:
+                self._started = now
             if result.get("status") == "SKIPPED":
                 reason = result.get("reason")
                 self._state.finish(name, "skipped", now, live.clean(reason) if isinstance(reason, str) else "")
@@ -246,6 +296,7 @@ class LiveView:
             if name == "github-release" and isinstance(url, str) and url.strip():
                 detail = live.clean(url)
             self._state.finish(name, "ok", now, detail)
+            self._next += [item for item in outcome.next if isinstance(item, dict)]
             if self._block is not None:
                 self._block.draw()
 
@@ -313,6 +364,24 @@ class LiveView:
     def chain_finished(self, ok: bool) -> None:
         self._event(self._commit, lambda: None)
         self._plain.chain_finished(ok)
+        if ok:
+            self._close_ok()
+
+    def _close_ok(self) -> None:
+        """The success closing, once: what was done and how long it took, then what to do next."""
+        if self._closed or self._off:
+            return
+        self._closed = True
+        took = live.format_elapsed(self._clock() - self._started) if self._started is not None else ""
+        done = f"{live.clean(self._released)} released" if self._released else "connectors finished"
+        lines: list[list[live.Seg]] = [[], [("✓", "green"), (f" {done}" + (f" in {took}" if took else ""), "bold")]]
+        steps = self._next or ([{"text": "release -fv"}] if self._released and RC_VERSION.search(self._released) else [])
+        for i, step in enumerate(steps):
+            lead = "  next  " if i == 0 else "        "
+            lines.append([(lead, "dim"), (live.clean(step.get("text", "")), "")])
+            if step.get("command"):
+                lines.append([("        " + live.clean(step["command"]), "")])
+        self._say(lines)
 
     # --- terminal ownership -----------------------------------------------------------------------------------------
 
