@@ -268,8 +268,24 @@ A connector is a `release.connectors` entry point pointing at a zero-arg callabl
 - `questions` → `{"protocol": 1, "questions": [...], "applies": true, "timeout_seconds": 1860}`. Not for this project: `"applies": false, "reason": "..."` (skipped, exit 0). A prerequisite that **already finished** unsuccessfully (e.g. a resumed build that is not `SUCCESS`): `"applies": false, "blocked": true, "reason": "..."` (recorded `failed` with that reason, exit 1). The CLI asks every connector before any `run`, so `prior` in `questions` does not include connectors that will run in this same invocation. If that result is simply not there yet, return the questions; `run` receives the real `prior` and is where a missing or failed prerequisite is refused. Question types `bool`, `choice`, `text`, `int`, `multi`, with `default`, `default_when`, `when`, `persist`, `pattern` (text), `min`/`max` (int). 30 s timeout.
 - `multi` asks "pick from this list": `{"id": "issues", "type": "multi", "prompt": "...", "options": [{"value": "ABC-1", "label": "ABC-1 Fix login"}], "default": ["ABC-1"], "other": {"pattern": "[A-Z][A-Z0-9_]+-[0-9]+"}}`. `options` may be plain strings; `default` is a subset of the values (none if omitted); `other` (optional) lets the user add extra values matching `pattern`; `persist` must stay `none`. The answer in `run` is a list of strings: the picked options in option order, then the extras. In the terminal the user sees a numbered `[x]`/`[ ]` list: Enter accepts, `2 5` toggles, `+KEY` adds, `-KEY` removes. `--defaults` takes `default`.
 - `"dry_run": "safe"` in the `questions` answer says the connector can run under `release --dry-run`: it builds or renders into `out_dir` and changes nothing outside it (no upload, no publish, no push; a publishing connector only reports what it would send). Without it, a dry run only lists the questions, as before. See [Dry run with connectors](#dry-run-with-connectors).
-- `run` → `{"protocol": 1, "ok": true, "result": {...}}`, optionally `status` (`interrupted`), `error`, `job_id`.
+- `run` → `{"protocol": 1, "ok": true, "result": {...}}`, optionally `status` (`interrupted`), `error`, `job_id`, `next` (see [Optional additions](#optional-additions-progress-caution-next)).
 - Any other `protocol`, invalid JSON, missing fields, or a non-zero exit from `run` marks the connector `failed` with the reason. On timeout or Ctrl-C the CLI sends SIGINT and waits 10 s for an `interrupted` answer carrying the `job_id`.
+
+### Optional additions: progress, `caution`, `next`
+
+All four are optional and part of protocol 1: a connector that ignores them works as before, and release-cli ignores any of them that is malformed (it never fails a connector, and the exit code does not change).
+
+- **Progress.** When release-cli shows a live console (a terminal, not `--json`, `--quiet`, `--dry-run`, `CI` or `NO_COLOR`), the `run` request has `"progress": true`. It is absent otherwise, and never in `questions`. Only then, a stderr line that starts with `@@release ` and holds a JSON object is read as a snapshot of the whole job, replacing the previous one:
+
+  ```
+  @@release {"text": "build #23", "stages": [{"name": "Build", "status": "running"}, {"name": "Deploy", "status": "pending"}]}
+  ```
+
+  `text` is what the job is doing now; `stages` is the ordered list, each `status` one of `pending`, `running`, `ok`, `failed`, `skipped`. Both keys are optional, unknown keys are ignored and a stage that does not fit is dropped. A line that does not parse is an ordinary log line. While `progress` is asked, send the snapshot instead of your own `job 23: RUNNING` style status lines; every other stderr line stays, and a line that starts with `warning:` is always kept under the connector's row.
+- **`caution`** on a question: `"caution": ["live"]`, values of that question whose answer deserves a second look (on a `choice` or `multi`, only values from `options` count; on anything else the list must hold strings, or it is dropped). On a final, the review lists an answer in the list first and highlights it. Confirming stays an explicit `y`.
+- **`next`** in the `run` response: `"next": [{"text": "promote or cancel the deploy:", "command": "release connectors run 1.5.0 --only demo-deploy"}]`. Each item has a `text` and an optional `command`; a malformed item is dropped. The live closing shows them as the next steps. They are not saved in the run state and not sent on in `prior`, because they go stale.
+
+Result keys with a meaning for the console, all optional: `log_file` (the path of a full log, shown when the connector failed), `failed_stage` (the name of the stage that failed, used when `stages` was not sent), and `status: "SKIPPED"` in an `ok` result (the connector had nothing to do: shown as skipped, not as done).
 
 ### Dry run with connectors
 

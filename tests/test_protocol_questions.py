@@ -206,3 +206,27 @@ def test_multi_without_other_refuses_unknown_keys(tmp_path: Path) -> None:
 def test_multi_defaults_takes_default_and_asks_nothing(tmp_path: Path) -> None:
     answers, asked = _collect(tmp_path, [], defaults=True, items=[MULTI])
     assert answers["issues"] == ["ABC-1", "ABC-2"] and asked == []
+
+
+# ---------- caution (optional) ----------
+
+
+def _choice(**extra: Any) -> dict[str, Any]:
+    return {"protocol": 1, "questions": [{"id": "target", "type": "choice", "prompt": "Where", "options": ["staging", "live"], "default": "staging", **extra}]}
+
+
+def test_caution_keeps_the_listed_option_values() -> None:
+    (q,) = parse_questions(_choice(caution=["live", "nowhere"])).items
+    assert q.caution == ("live",)  # a value that is not an option is ignored
+
+
+def test_caution_of_a_text_question_is_kept_as_given() -> None:
+    resp = {"protocol": 1, "questions": [{"id": "env", "type": "text", "prompt": "Env", "caution": ["prod"]}]}
+    assert parse_questions(resp).items[0].caution == ("prod",)
+
+
+@pytest.mark.parametrize("bad", ["live", {"live": True}, 7, [1, 2], ["live", 3], None])
+def test_malformed_caution_is_ignored_and_the_question_still_works(bad: Any) -> None:
+    (q,) = parse_questions(_choice(caution=bad)).items
+    assert q.caution == ()
+    assert q.value_error("live") is None and q.default == "staging"

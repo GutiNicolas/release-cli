@@ -14,6 +14,7 @@ import pytest
 from release_cli import commands, connectors
 from release_cli.cli import main
 from release_cli.config import load
+from release_cli.view import PlainView
 from tests.conftest import write_config
 
 FAKE = str(Path(__file__).parent / "fixtures" / "fake_connector.py")
@@ -545,3 +546,101 @@ def test_final_with_rc_status_keeps_jira_before_the_deploy(project: Path) -> Non
     install_fakes(("jira", "echo"), ("platform-deploy", "echo"), jira=RC_JIRA)
     ok, _ = run(project, defaults=True, version="1.5.0")
     assert ok and ran(project) == ["jira", "platform-deploy"]
+
+
+# ---------- optional protocol additions: progress, caution, next ----------
+
+
+class LiveStub(PlainView):
+    """A view that says it is live and records what the chain tells it, without drawing anything."""
+
+    live = True
+
+    def __init__(self) -> None:
+        self.events: list[tuple[str, str, Any]] = []
+
+    def connector_line(self, name: str, line: str) -> None:
+        self.events.append(("line", name, line.rstrip("\n")))
+
+    def connector_progress(self, name: str, snapshot: Any) -> None:
+        self.events.append(("progress", name, dict(snapshot)))
+
+    def connector_done(self, name: str, outcome: connectors.Outcome) -> None:
+        self.events.append(("done", name, outcome))
+
+
+def run_with(project: Path, view: Any, **kw: Any) -> bool:
+    cfg = load(project)
+    assert cfg is not None
+    return commands.post_push(project, cfg, "1.5.0-rc0", "abc123", defaults=True, dry_run=False, start=None, ask=lambda _p: "", view=view, **kw)
+
+
+def run_one(behavior: str, request: dict[str, Any], view: Any) -> connectors.Outcome:
+    conn = connectors.Connector(name="demo-deploy", command=[sys.executable, FAKE, behavior])
+    return connectors.run_connector(conn, {"connector": "demo-deploy", "prior": {}, "tags": ["v1"], "action": "run", **request}, 30, view)
+
+
+def test_run_request_has_no_progress_key_under_plain_view(project: Path) -> None:
+    install_fakes(("demo-build", "progress"))
+    ok, _ = run(project, defaults=True)
+    assert ok
+    assert all("progress" not in req for req in run_requests(project))
+
+
+def test_progress_is_asked_for_on_run_under_a_live_view_and_never_on_questions(project: Path) -> None:
+    install_fakes(("demo-build", "progress"))
+    assert run_with(project, LiveStub())
+    assert [c["request"].get("progress") for c in calls(project) if c["action"] == "run"] == [True]
+    assert all("progress" not in c["request"] for c in calls(project) if c["action"] == "questions")
+
+
+def test_release_line_becomes_one_progress_event_and_is_not_printed_as_a_line() -> None:
+    view = LiveStub()
+    run_one("progress", {"progress": True}, view)
+    snaps = [e for e in view.events if e[0] == "progress"]
+    assert [s[2]["text"] for s in snaps] == ["build #23", "deploying"]
+    assert snaps[0][2]["stages"] == [{"name": "Build", "status": "running"}, {"name": "Deploy", "status": "pending"}]
+    lines = [e[2] for e in view.events if e[0] == "line"]
+    assert lines == ["warning: cache is cold"]  # the snapshots are not log lines
+
+
+def test_release_line_is_an_ordinary_line_when_progress_was_not_asked_for() -> None:
+    view = LiveStub()
+    run_one("raw-release", {}, view)
+    assert [e[2] for e in view.events if e[0] == "line"] == ['@@release {"text": "build #23"}']
+    assert not [e for e in view.events if e[0] == "progress"]
+
+
+def test_malformed_release_lines_are_ordinary_lines_even_when_asked() -> None:
+    view = LiveStub()
+    out = run_one("garbage", {"progress": True}, view)
+    assert out.status == "ok"
+    assert [e[2] for e in view.events if e[0] == "line"] == ["@@release {not json", '@@release ["a list"]', '@@release {"text": 5, "stages": "no"}']
+    assert not [e for e in view.events if e[0] == "progress"]
+
+
+def test_a_snapshot_keeps_good_stages_and_drops_bad_ones_and_unknown_keys() -> None:
+    line = '@@release {"text": "x", "colour": 1, "stages": [{"name": "A", "status": "ok"}, {"name": "B", "status": "weird"}, {"status": "ok"}, 3]}'
+    assert connectors.parse_progress(line) == {"text": "x", "stages": [{"name": "A", "status": "ok"}]}
+    assert connectors.parse_progress("@@release {}") == {}
+    assert connectors.parse_progress("build #23") is None
+
+
+def test_next_reaches_the_view_and_is_not_saved_or_sent_on(project: Path) -> None:
+    install_fakes(("demo-build", "progress"), ("demo-deploy", "ok"))
+    view = LiveStub()
+    assert run_with(project, view)
+    done = {e[1]: e[2] for e in view.events if e[0] == "done"}
+    assert done["demo-build"].next == [{"text": "promote or cancel the deploy:", "command": "release connectors run 1.5.0-rc0 --only demo-deploy"}]
+    saved = (connectors.state_path(project.name, "1.5.0-rc0")).read_text(encoding="utf-8")
+    assert '"next"' not in saved and "promote or cancel" not in saved
+    assert "next" not in run_requests(project, "demo-deploy")[0]["prior"]["demo-build"]
+
+
+def test_malformed_additions_never_fail_a_connector_or_change_the_exit_code(project: Path) -> None:
+    install_fakes(("demo-build", "garbage"))
+    view = LiveStub()
+    assert run_with(project, view)
+    done = [e[2] for e in view.events if e[0] == "done"]
+    assert done[0].next == [{"text": "ok one"}]  # the one well-formed item; the bad command is dropped, not the item
+    assert connectors.load_state(project.name, "1.5.0-rc0")["connectors"]["demo-build"]["status"] == "ok"

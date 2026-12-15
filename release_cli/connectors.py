@@ -52,6 +52,8 @@ BUILTIN_CONFIG: dict[str, dict[str, Any]] = {"cursor-review": {"slack_cloud": Fa
 NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]*$")
 QUESTION_ID_RE = re.compile(r"^[A-Za-z0-9_]+$")
 STATUSES = ("ok", "failed", "interrupted")
+PROGRESS_PREFIX = "@@release "
+STAGE_STATUSES = ("pending", "running", "ok", "failed", "skipped")
 ENTRY_POINT_SHIM = (
     "import sys\n"
     "from importlib.metadata import entry_points\n"
@@ -211,6 +213,7 @@ class Question:
     hi: int | None = None
     labels: tuple[str, ...] = ()  # multi: display text per option, same order as `options`
     other: str | None = None  # multi: pattern extra values must match; None = no extras
+    caution: tuple[str, ...] = ()  # values the connector marks as risky; the live REVIEW highlights them
 
     def value_error(self, value: Any) -> str | None:
         """Why `value` is not a valid answer to this question, or None."""
@@ -265,6 +268,8 @@ class Outcome:
     error: str | None = None
     job_id: str | None = None
     ctrl_c: bool = False
+    # `next` from the run response: for the view's closing only. Never in `entry()`, so it is not saved or sent on.
+    next: list[dict[str, str]] = field(default_factory=list)
 
     def entry(self) -> dict[str, Any]:
         return {"status": self.status, "result": self.result, "error": self.error, "job_id": self.job_id}
@@ -378,7 +383,7 @@ def _parse_question(item: Any, idx: int, seen: set[str]) -> Question:
     default = item.get("default")
     if qtype == "multi" and default is None:
         default = []
-    q = Question(qid, qtype, prompt.strip(), default, options, required, persist, when, (), pattern, lo, hi, labels, other)
+    q = Question(qid, qtype, prompt.strip(), default, options, required, persist, when, (), pattern, lo, hi, labels, other, _parse_caution(item.get("caution"), qtype, options))
     if q.default is not None or qtype in ("bool", "choice"):
         if (err := q.value_error(q.default)) is not None:
             raise ProtocolError(f"{qid}: default: {err}")
@@ -397,6 +402,62 @@ def _parse_question(item: Any, idx: int, seen: set[str]) -> Question:
             raise ProtocolError(f"{where_rule}.default: {err}")
         rules.append((cond, rule["default"]))
     return replace(q, default_when=tuple(rules))
+
+
+def _parse_caution(raw: Any, qtype: str, options: tuple[str, ...]) -> tuple[str, ...]:
+    """`caution` is optional and advisory: anything that is not a list of strings is dropped, never an error."""
+    if not isinstance(raw, list) or not all(isinstance(v, str) for v in raw):
+        return ()
+    if qtype in ("choice", "multi"):
+        return tuple(v for v in raw if v in options)
+    return tuple(raw)
+
+
+def _parse_next(raw: Any) -> list[dict[str, str]]:
+    """`next` is optional and advisory: keep the well-formed `{text, command?}` items, drop the rest."""
+    if not isinstance(raw, list):
+        return []
+    items: list[dict[str, str]] = []
+    for item in raw:
+        if not isinstance(item, dict) or not isinstance(item.get("text"), str) or not item["text"].strip():
+            continue
+        entry = {"text": item["text"].strip()}
+        command = item.get("command")
+        if isinstance(command, str) and command.strip():
+            entry["command"] = command.strip()
+        items.append(entry)
+    return items
+
+
+def parse_progress(line: str) -> dict[str, Any] | None:
+    """A `@@release {json}` stderr line as a snapshot `{"text"?: str, "stages"?: [{name, status}]}`, or None.
+
+    None means "not a progress line": the caller treats it as an ordinary log line. Unknown keys are ignored
+    and a stage that is not `{name: str, status: known}` is dropped.
+    """
+    if not line.startswith(PROGRESS_PREFIX):
+        return None
+    try:
+        raw = json.loads(line[len(PROGRESS_PREFIX):])
+    except ValueError:
+        return None
+    if not isinstance(raw, dict):
+        return None
+    text, stages = raw.get("text"), raw.get("stages")
+    if "text" in raw and not isinstance(text, str):
+        return None
+    if "stages" in raw and not isinstance(stages, list):
+        return None
+    snapshot: dict[str, Any] = {}
+    if isinstance(text, str):
+        snapshot["text"] = text
+    if isinstance(stages, list):
+        snapshot["stages"] = [
+            {"name": st["name"], "status": st["status"]}
+            for st in stages
+            if isinstance(st, dict) and isinstance(st.get("name"), str) and st.get("status") in STAGE_STATUSES
+        ]
+    return snapshot
 
 
 def _parse_multi(item: dict[str, Any], qid: str) -> tuple[tuple[str, ...], tuple[str, ...], str | None]:
@@ -455,7 +516,7 @@ def parse_run(resp: Any) -> Outcome:
         raise ProtocolError("error must be a string")
     if job_id is not None and not isinstance(job_id, str):
         raise ProtocolError("job_id must be a string")
-    return Outcome(status=status, result=result, error=error, job_id=job_id)
+    return Outcome(status=status, result=result, error=error, job_id=job_id, next=_parse_next(resp.get("next")))
 
 
 @dataclass
@@ -500,10 +561,15 @@ def call(
         raise ConnectorError(f"cannot start {conn.command[0]}: {exc.strerror or exc}") from exc
     out: list[str] = []
     tail: deque[str] = deque(maxlen=STDERR_TAIL)
+    want_progress = request.get("progress") is True
 
     def pump_err() -> None:
         assert proc.stderr is not None
         for line in proc.stderr:
+            snapshot = parse_progress(line) if want_progress else None
+            if snapshot is not None:
+                view.connector_progress(conn.name, snapshot)  # not a log line: keeps the tail free of JSON
+                continue
             view.connector_line(conn.name, line)
             tail.append(line.rstrip("\n"))
 
@@ -851,6 +917,7 @@ def confirm_final(
     dry_run: bool,
     ask: prompts.Ask,
     view: View,
+    cautions: dict[str, dict[str, tuple[str, ...]]] | None = None,
 ) -> bool:
     """On a final, show every answer and run only on an explicit `y`: Enter says no.
 
@@ -860,10 +927,19 @@ def confirm_final(
     if context.get("mode") != "fv" or dry_run or defaults or not ready:
         return True
     version = context["release_version"]
+    cautions = cautions or {}
+
+    def risky(name: str, qid: str, value: Any) -> bool:
+        marked = cautions.get(name, {}).get(qid, ())
+        return any(v in marked for v in value) if isinstance(value, list) else isinstance(value, str) and value in marked
+
     view.review(
         version,
         {
-            name: [ReviewRow(qid, labels.get(name, {}).get(qid, qid), _shown(value)) for qid, value in answers.items()]
+            name: [
+                ReviewRow(qid, labels.get(name, {}).get(qid, qid), _shown(value), risky(name, qid, value))
+                for qid, value in answers.items()
+            ]
             for name, (_request, answers, _timeout, _job) in ready.items()
         },
     )
@@ -915,6 +991,7 @@ def run_chain(
     ask_further = True
     dry_safe: set[str] = set()
     labels: dict[str, dict[str, str]] = {}  # name -> question id -> prompt, for the final's review
+    cautions: dict[str, dict[str, tuple[str, ...]]] = {}  # name -> question id -> risky values
     out_dir: Path | None = None
 
     def record(conn: Connector, outcome: Outcome, resume_job: str | None, *, publish: bool = True) -> bool:
@@ -948,6 +1025,7 @@ def run_chain(
         early.clear()
         dry_safe.clear()
         labels.clear()
+        cautions.clear()
         ask_further, all_ok = True, True
         for conn in conns:
             if not conn.enabled or not ask_further:
@@ -999,10 +1077,11 @@ def run_chain(
             timeout = conn.timeout_seconds or qs.timeout_seconds or DEFAULT_RUN_TIMEOUT
             request["config"] = {**conn.config, **project_values}
             labels[conn.name] = {q.id: q.prompt for q in qs.items}
+            cautions[conn.name] = {q.id: q.caution for q in qs.items if q.caution}
             ready[conn.name] = (request, answers, timeout, resume_job)
 
     ask_all()
-    while not confirm_final(context, ready, labels, defaults=defaults, dry_run=dry_run, ask=ask, view=view):
+    while not confirm_final(context, ready, labels, defaults=defaults, dry_run=dry_run, ask=ask, view=view, cautions=cautions):
         view.info("asking again (Ctrl-C stops; the tags stay pushed). Values saved for this project are not asked again; change them with `release edit`")
         ask_all()
 
@@ -1029,6 +1108,8 @@ def run_chain(
         request, answers, timeout, resume_job = planned
         view.connector_started(conn.name, resume_job)
         run_request = {**request, "action": "run", "answers": answers, "out_dir": str(out_dir) if out_dir else None, "run_dir": run_dir}
+        if view.live:
+            run_request["progress"] = True  # asked only by a live view; plain output and older connectors stay as they were
         outcome = run_connector(conn, run_request, timeout, view)
         if record(conn, outcome, resume_job):
             view.chain_broken(conn.name, "break_on_error")
