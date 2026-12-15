@@ -1,0 +1,19 @@
+STARTING RELEASE
+TOOL: maven
+CURRENT VERSION: 1.4.0-SNAPSHOT
+PROJECT ARTIFACT: example-app
+RELEASE VERSION: 1.5.0-rc0
+NEXT SNAPSHOT: 1.5.0-rc0-SNAPSHOT
+TAGS: 1.5.0-rc0, example-app-1.5.0-rc0
+HOOKS: none
+RELEASE example-app-1.5.0-rc0 FINISHED!
+CONNECTOR demo-build
+CONNECTOR demo-sign
+skipping demo-sign: does not apply to this project (the connector gave no reason)
+CONNECTOR demo-publish
+skipping demo-publish: does not apply to this project: no manifest found; not a demo service
+CONNECTOR demo-deploy
+running demo-build
+demo-build: ok
+running demo-deploy
+demo-deploy: ok

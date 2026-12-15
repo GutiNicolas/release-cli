@@ -1,0 +1,19 @@
+STARTING RELEASE
+TOOL: maven
+CURRENT VERSION: 1.4.0-SNAPSHOT
+PROJECT ARTIFACT: example-app
+RELEASE VERSION: 1.5.0-rc0
+NEXT SNAPSHOT: 1.5.0-rc0-SNAPSHOT
+TAGS: 1.5.0-rc0, example-app-1.5.0-rc0
+HOOKS: none
+RELEASE example-app-1.5.0-rc0 FINISHED!
+CONNECTOR demo-build
+CONNECTOR demo-deploy
+CONNECTOR demo-notify
+running demo-build
+demo-build: ok
+running demo-deploy
+demo-deploy: failed: run exited 3; stderr tail: kaput
+  the tag 1.5.0-rc0 stays pushed. resume: release connectors run 1.5.0-rc0 --from demo-deploy
+  details: release connectors status 1.5.0-rc0 --json
+  break_on_error: chain stopped after demo-deploy

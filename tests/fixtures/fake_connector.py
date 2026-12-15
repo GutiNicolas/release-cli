@@ -45,6 +45,8 @@ if action == "questions":
         time.sleep(10)
     if behavior == "not-applies":
         reply({"protocol": 1, "applies": False, "questions": []})
+    if behavior == "no-manifest":
+        reply({"protocol": 1, "applies": False, "reason": "no manifest found; not a demo service", "questions": []})
     if behavior == "not-for-repo":
         reply({"protocol": 1, "applies": False, "reason": "no Dockerfile; not a Platform service", "questions": []})
     if behavior == "blocked":
@@ -99,6 +101,11 @@ if behavior == "interrupt":
     if req.get("resume_job_id"):
         reply({"protocol": 1, "ok": True, "result": {"polled": req["resume_job_id"], "status": "SUCCESS"}})
     reply({"protocol": 1, "ok": False, "status": "interrupted", "job_id": "job-1", "error": "poll timeout", "result": {}}, code=130)
+if behavior == "chatty":
+    # a build that talks on stderr while it works, then succeeds
+    for line in ("job 41: RUNNING", "job 41: stage Build", "warning: cache is cold"):
+        print(line, file=sys.stderr, flush=True)
+    echo()
 if behavior == "slow-run":
     try:
         time.sleep(30)
