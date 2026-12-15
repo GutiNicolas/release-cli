@@ -6,6 +6,7 @@ import argparse
 import getpass
 import hashlib
 import json
+import os
 import re
 import shlex
 import shutil
@@ -31,8 +32,9 @@ from release_cli.config import (
     update_file,
 )
 from release_cli.tagformat import DEFAULT, TagScheme
-from release_cli.ui import alert, fail, info, warn
+from release_cli.ui import fail, info, warn
 from release_cli.versioning import PlanError, parse
+from release_cli.view import PlainView, View, choose
 
 COMMANDS = ("connector", "connectors", "hook", "edit", "update", "status", "undo", "notes", "history", "doctor", "hotfix", "secret")
 GITHUB_URL = re.compile(r"^(https://[^/@\s]+/[^/@\s]+/[^/@\s]+?)(?:\.git)?/?(?:@(\S+))?$")
@@ -479,14 +481,16 @@ def post_push(
     only: str | None = None,
     ask: prompts.Ask = input,
     report: dict[str, Any] | None = None,
+    view: View | None = None,
 ) -> bool:
     """The post-push phase. Returns False when a connector failed. Never resets or deletes tags."""
-    conns = cx.resolve(cx.load_global(), cfg.connectors, warn=warn)
+    view = view or PlainView()
+    conns = cx.resolve(cx.load_global(), cfg.connectors, warn=view.warn)
     if not conns:
-        info("CONNECTORS: none")
+        view.info("CONNECTORS: none")
         return True
     context = cx.build_context(cwd, gitops.remote_url(), cfg.tags, release_version, sha)
-    conns = cx.rc_order(conns, context, log=info)
+    conns = cx.rc_order(conns, context, log=view.info)
     state = cx.load_state(context["repo"], context["tag"]) or cx.new_state(context)
     state.update({k: v for k, v in context.items() if k != "protocol"})
     saved = state.setdefault("connectors", {})
@@ -505,7 +509,7 @@ def post_push(
         prior = _prior_from(saved, names[:idx])
     return cx.run_chain(
         context, selected, state=state, prior=prior, cwd=cwd, project=dict(cfg.connectors),
-        defaults=defaults, dry_run=dry_run, log=info, ask=ask, alert=alert, report=report,
+        defaults=defaults, dry_run=dry_run, view=view, ask=ask, report=report,
     )
 
 
@@ -541,13 +545,19 @@ def connectors_run(tag: str, *, start: str | None, only: str | None, defaults: b
         raise cx.ConnectorError(f"tag {tag} is not on origin; connectors only run for pushed tags")
     if not gitops.tag_exists_local(tag):
         gitops.fetch_tag(tag)
+    view = choose(stdout=sys.stdout, stderr=sys.stderr, env=os.environ, dry_run=dry_run)
     try:
-        ok = post_push(cwd, cfg, version, gitops.tag_commit(tag), defaults=defaults, dry_run=dry_run, start=start, only=only)
-    except (cx.ChainInterrupted, KeyboardInterrupt):
-        info(f"interrupted. the tag stays. {interrupted_hint(cwd, primary)}")
-        raise SystemExit(130) from None
+        try:
+            ok = post_push(
+                cwd, cfg, version, gitops.tag_commit(tag), defaults=defaults, dry_run=dry_run, start=start, only=only, view=view
+            )
+        except (cx.ChainInterrupted, KeyboardInterrupt):
+            view.interrupted(f"interrupted. the tag stays. {interrupted_hint(cwd, primary)}")
+            raise SystemExit(130) from None
+    finally:
+        view.close()
     if not ok:
-        fail(f"a connector did not finish for {primary}; the tag stays. see: release connectors status {primary}")
+        view.release_failed(f"a connector did not finish for {primary}; the tag stays. see: release connectors status {primary}")
 
 
 def interrupted_hint(cwd: Path, tag: str) -> str:
