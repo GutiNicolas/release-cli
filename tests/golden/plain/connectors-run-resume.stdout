@@ -1,0 +1,3 @@
+CONNECTOR demo-deploy
+running demo-deploy
+demo-deploy: ok

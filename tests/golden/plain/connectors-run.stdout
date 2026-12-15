@@ -1,0 +1,3 @@
+CONNECTOR demo-build
+running demo-build
+demo-build: ok

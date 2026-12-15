@@ -73,6 +73,8 @@ if action == "questions":
             "other": {"pattern": "[A-Z][A-Z0-9_]+-[0-9]+"},
         }
         reply({"protocol": 1, "questions": [multi]})
+    if behavior == "no-manifest":
+        reply({"protocol": 1, "applies": False, "reason": "no manifest found; not a demo service", "questions": []})
     if behavior == "ok":
         reply({"protocol": 1, "questions": [{"id": "go", "type": "bool", "prompt": "Go?", "default": True}]})
     reply({"protocol": 1, "questions": [], "timeout_seconds": 1 if behavior == "slow-run" else 60})
@@ -99,6 +101,11 @@ if behavior == "interrupt":
     if req.get("resume_job_id"):
         reply({"protocol": 1, "ok": True, "result": {"polled": req["resume_job_id"], "status": "SUCCESS"}})
     reply({"protocol": 1, "ok": False, "status": "interrupted", "job_id": "job-1", "error": "poll timeout", "result": {}}, code=130)
+if behavior == "chatty":
+    # a build that talks on stderr while it works, then succeeds
+    for line in ("job 41: RUNNING", "job 41: stage Build", "warning: cache is cold"):
+        print(line, file=sys.stderr, flush=True)
+    echo()
 if behavior == "slow-run":
     try:
         time.sleep(30)

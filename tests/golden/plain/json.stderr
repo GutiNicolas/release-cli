@@ -1,0 +1,17 @@
+STARTING RELEASE
+TOOL: maven
+CURRENT VERSION: 1.4.0-SNAPSHOT
+PROJECT ARTIFACT: example-app
+RELEASE VERSION: 1.5.0-rc0
+NEXT SNAPSHOT: 1.5.0-rc0-SNAPSHOT
+TAGS: 1.5.0-rc0, example-app-1.5.0-rc0
+HOOKS: none
+CONNECTOR demo-build
+CONNECTOR demo-deploy
+running demo-build
+[demo-build] job 41: RUNNING
+[demo-build] job 41: stage Build
+[demo-build] warning: cache is cold
+demo-build: ok
+running demo-deploy
+demo-deploy: ok
