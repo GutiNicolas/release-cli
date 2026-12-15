@@ -30,6 +30,7 @@ from release_cli.config import (
     set_connector_value,
 )
 from release_cli.tagformat import TagScheme, tag_of
+from release_cli.view import PlainView, ReviewRow, View
 
 PROTOCOL = 1
 QUESTIONS_TIMEOUT = 30.0
@@ -481,7 +482,10 @@ def _stop(proc: subprocess.Popen[str], grace: float) -> None:
         proc.wait()
 
 
-def call(conn: Connector, action: str, request: dict[str, Any], *, timeout: float, grace: float, cwd: str | None = None) -> Call:
+def call(
+    conn: Connector, action: str, request: dict[str, Any], *, timeout: float, grace: float, cwd: str | None = None, view: View | None = None
+) -> Call:
+    view = view or PlainView()
     try:
         proc = subprocess.Popen(
             [*conn.command, action],
@@ -500,8 +504,7 @@ def call(conn: Connector, action: str, request: dict[str, Any], *, timeout: floa
     def pump_err() -> None:
         assert proc.stderr is not None
         for line in proc.stderr:
-            sys.stderr.write(f"[{conn.name}] {line}" if line.endswith("\n") else f"[{conn.name}] {line}\n")
-            sys.stderr.flush()
+            view.connector_line(conn.name, line)
             tail.append(line.rstrip("\n"))
 
     readers = [
@@ -541,8 +544,8 @@ def _with_tail(msg: str, tail: list[str]) -> str:
     return msg if not tail else f"{msg}; stderr tail: {tail[-1]}"
 
 
-def ask_questions(conn: Connector, request: dict[str, Any]) -> Questions:
-    got = call(conn, "questions", request, timeout=QUESTIONS_TIMEOUT, grace=0, cwd=request.get("repo_root"))
+def ask_questions(conn: Connector, request: dict[str, Any], view: View | None = None) -> Questions:
+    got = call(conn, "questions", request, timeout=QUESTIONS_TIMEOUT, grace=0, cwd=request.get("repo_root"), view=view)
     if got.stopped == "ctrl-c":
         raise KeyboardInterrupt
     if got.stopped == "timeout":
@@ -555,9 +558,9 @@ def ask_questions(conn: Connector, request: dict[str, Any]) -> Questions:
         raise ConnectorError(_with_tail(f"invalid questions response: {exc}", got.stderr_tail)) from exc
 
 
-def run_connector(conn: Connector, request: dict[str, Any], timeout: float) -> Outcome:
+def run_connector(conn: Connector, request: dict[str, Any], timeout: float, view: View | None = None) -> Outcome:
     try:
-        got = call(conn, "run", request, timeout=timeout, grace=STOP_GRACE, cwd=request.get("repo_root"))
+        got = call(conn, "run", request, timeout=timeout, grace=STOP_GRACE, cwd=request.get("repo_root"), view=view)
     except ConnectorError as exc:
         return Outcome(status="failed", error=str(exc))
     parsed: Outcome | None = None
@@ -633,16 +636,17 @@ def _missing(conn: Connector, q: Question, why: str) -> MissingAnswer:
     return MissingAnswer(f"{why} for {conn.name}.{q.id}; run without --defaults to answer it")
 
 
-def _ask_one(conn: Connector, q: Question, default: Any, *, defaults: bool, ask: prompts.Ask) -> Any:
+def _ask_one(conn: Connector, q: Question, default: Any, *, defaults: bool, ask: prompts.Ask, view: View) -> Any:
     """The answer, or None when an optional text/int was left empty."""
     try:
-        return _ask_one_raw(conn, q, default, defaults=defaults, ask=ask)
+        with view.paused():
+            return _ask_one_raw(conn, q, default, defaults=defaults, ask=ask, view=view)
     except EOFError as exc:
         raise MissingAnswer(f"no answer for {conn.name}.{q.id} (stdin closed); run from a terminal or with --defaults") from exc
 
 
-def _ask_one_raw(conn: Connector, q: Question, default: Any, *, defaults: bool, ask: prompts.Ask) -> Any:
-    label = f"[{conn.name}] {q.prompt}"
+def _ask_one_raw(conn: Connector, q: Question, default: Any, *, defaults: bool, ask: prompts.Ask, view: View) -> Any:
+    label = view.question_label(conn.name, q.prompt)
     if q.type == "bool":
         return prompts.ask_bool(label, default, defaults=defaults, ask=ask)
     if q.type == "choice":
@@ -675,7 +679,9 @@ def collect_answers(
     defaults: bool,
     ask: prompts.Ask,
     persist: bool = True,
+    view: View | None = None,
 ) -> dict[str, Any]:
+    view = view or PlainView()
     answers: dict[str, Any] = {}
     for q in items:
         if not _matches(q.when, answers):
@@ -690,8 +696,8 @@ def collect_answers(
                 continue
             if defaults:
                 raise _missing(conn, q, f"stored value {stored!r} is invalid ({err})")
-            print(f"  stored {conn.name}.{q.id} = {stored!r} is invalid ({err}); asking again")
-        value = _ask_one(conn, q, q.default_for(answers), defaults=defaults, ask=ask)
+            view.stored_answer_invalid(conn.name, q.id, stored, err)
+        value = _ask_one(conn, q, q.default_for(answers), defaults=defaults, ask=ask, view=view)
         if value is None:
             continue
         if q.persist == "project" and persist:  # a dry run writes no config
@@ -844,7 +850,7 @@ def confirm_final(
     defaults: bool,
     dry_run: bool,
     ask: prompts.Ask,
-    log: Callable[[str], None],
+    view: View,
 ) -> bool:
     """On a final, show every answer and run only on an explicit `y`: Enter says no.
 
@@ -854,15 +860,16 @@ def confirm_final(
     if context.get("mode") != "fv" or dry_run or defaults or not ready:
         return True
     version = context["release_version"]
-    log(f"REVIEW final {version}: nothing has run yet")
-    for name, (_request, answers, _timeout, _job) in ready.items():
-        log(f"  {name}")
-        for qid, value in answers.items():
-            log(f"    {labels.get(name, {}).get(qid, qid)}: {_shown(value)}")
-        if not answers:
-            log("    (no questions)")
+    view.review(
+        version,
+        {
+            name: [ReviewRow(qid, labels.get(name, {}).get(qid, qid), _shown(value)) for qid, value in answers.items()]
+            for name, (_request, answers, _timeout, _job) in ready.items()
+        },
+    )
     try:
-        return prompts.ask_bool(f"Run these connectors for final {version}?", False, ask=ask)
+        with view.paused():
+            return prompts.ask_bool(f"Run these connectors for final {version}?", False, ask=ask)
     except EOFError as exc:
         raise MissingAnswer(
             f"no confirmation for final {version} (stdin closed) and nothing ran; "
@@ -880,9 +887,8 @@ def run_chain(
     project: dict[str, Any],
     defaults: bool,
     dry_run: bool,
-    log: Callable[[str], None],
+    view: View | None = None,
     ask: prompts.Ask = input,
-    alert: Callable[[str], None] | None = None,
     report: dict[str, Any] | None = None,
 ) -> bool:
     """Ask every enabled connector, then run that chain. Returns False if any failed. Never touches git.
@@ -895,10 +901,11 @@ def run_chain(
     those safe connectors), so the caller can fail on one that did not finish ok.
     """
     tag = tag_of(context)
-    alert = alert or log  # failures and resume hints; the CLI keeps them visible under --quiet
+    view = view or PlainView()
     misordered = jira_after_deploy(conns) if context.get("mode") == "fv" else None
     if misordered:
-        alert(f"{misordered}; nothing ran. Put jira first in `order` (`release edit`), then: release connectors run {tag}")
+        view.alert(f"{misordered}; nothing ran. Put jira first in `order` (`release edit`), then: release connectors run {tag}")
+        view.chain_finished(False)
         return False
     saved: dict[str, Any] = state.setdefault("connectors", {})
     # name -> (request, answers, timeout, resume_job)
@@ -927,17 +934,10 @@ def run_chain(
         if report is not None and conn.name in dry_safe:
             report.setdefault("connectors", {})[conn.name] = outcome.entry()
         if outcome.status == "ok":
-            log(f"{conn.name}: ok")
+            view.connector_done(conn.name, outcome)
             return False
         all_ok = False
-        alert(f"{conn.name}: {outcome.status}: {outcome.error or 'no reason given'}")
-        if outcome.job_id:
-            alert(f"  job_id: {outcome.job_id}")
-        if dry_run:
-            alert("  dry-run: nothing was tagged, pushed or published")
-        else:
-            alert(f"  the tag {tag} stays pushed. resume: {resume_hint(tag, conn.name)}")
-            alert(f"  details: release connectors status {tag} --json")
+        view.connector_failed(conn.name, outcome, tag=tag, resume_command=resume_hint(tag, conn.name), dry_run=dry_run)
         if outcome.ctrl_c:
             raise ChainInterrupted(conn.name)
         return outcome.status != "ok" and conn.break_on_error
@@ -966,27 +966,26 @@ def run_chain(
                 "out_dir": None,
                 "run_dir": None,
             }
-            log(f"CONNECTOR {conn.name}" + (f" (resuming job {resume_job})" if resume_job else ""))
+            view.questions_for(conn.name, resume_job)
             try:
-                qs = ask_questions(conn, {**request, "action": "questions"})
+                qs = ask_questions(conn, {**request, "action": "questions"}, view)
                 if qs.blocked and dry_run:
-                    log(f"  (dry-run: {conn.name} would be blocked: {qs.reason or 'prerequisite not met'})")
+                    view.info(f"  (dry-run: {conn.name} would be blocked: {qs.reason or 'prerequisite not met'})")
                     continue
                 if qs.blocked:
                     raise ConnectorError(f"blocked: {qs.reason or 'a prerequisite failed (the connector gave no reason)'}")
                 if not qs.applies:
-                    why = f": {qs.reason}" if qs.reason else " (the connector gave no reason)"
-                    log(f"skipping {conn.name}: does not apply to this project{why}")
+                    view.connector_skipped(conn.name, qs.reason)
                     continue
                 if dry_run and not qs.dry_run_safe:
                     for q in qs.items:
-                        log(f"  ? {describe(q)}")
-                    log(f"  (dry-run: {conn.name} run not called)")
+                        view.info(f"  ? {describe(q)}")
+                    view.info(f"  (dry-run: {conn.name} run not called)")
                     continue
                 if dry_run:
                     dry_safe.add(conn.name)
                 answers = collect_answers(
-                    conn, qs.items, cwd=cwd, project_values=project_values, defaults=defaults, ask=ask, persist=not dry_run
+                    conn, qs.items, cwd=cwd, project_values=project_values, defaults=defaults, ask=ask, persist=not dry_run, view=view
                 )
             except ConnectorError as exc:
                 outcome = Outcome(status="failed", error=str(exc))
@@ -994,7 +993,7 @@ def run_chain(
                 if record(conn, outcome, resume_job, publish=False):
                     ask_further = False
                     if dry_run:
-                        log(f"  break_on_error: chain stopped after {conn.name}")
+                        view.chain_broken(conn.name, "break_on_error")
                 continue
             project[conn.name] = project_values  # answers saved for the project are not asked again on a re-ask
             timeout = conn.timeout_seconds or qs.timeout_seconds or DEFAULT_RUN_TIMEOUT
@@ -1003,8 +1002,8 @@ def run_chain(
             ready[conn.name] = (request, answers, timeout, resume_job)
 
     ask_all()
-    while not confirm_final(context, ready, labels, defaults=defaults, dry_run=dry_run, ask=ask, log=log):
-        log("asking again (Ctrl-C stops; the tags stay pushed). Values saved for this project are not asked again; change them with `release edit`")
+    while not confirm_final(context, ready, labels, defaults=defaults, dry_run=dry_run, ask=ask, view=view):
+        view.info("asking again (Ctrl-C stops; the tags stay pushed). Values saved for this project are not asked again; change them with `release edit`")
         ask_all()
 
     if dry_run and ready:
@@ -1014,24 +1013,25 @@ def run_chain(
         out_dir.mkdir(parents=True)
         if report is not None:
             report["dir"] = str(out_dir)
-        log(f"DRY-RUN DIR: {out_dir}")
-    run_dir = _make_run_dir(context["repo"], tag, alert) if ready and not dry_run else None
+        view.info(f"DRY-RUN DIR: {out_dir}")
+    run_dir = _make_run_dir(context["repo"], tag, view.alert) if ready and not dry_run else None
 
     for conn in conns:
         if conn.name in early:
             prior[conn.name] = early[conn.name].entry()
             if conn.break_on_error:
-                log(f"  break_on_error: chain stopped after {conn.name}")
+                view.chain_broken(conn.name, "break_on_error")
                 break
             continue
         planned = ready.get(conn.name)
         if planned is None:
             continue
         request, answers, timeout, resume_job = planned
-        log(f"running {conn.name}" + (f" (resuming job {resume_job})" if resume_job else ""))
+        view.connector_started(conn.name, resume_job)
         run_request = {**request, "action": "run", "answers": answers, "out_dir": str(out_dir) if out_dir else None, "run_dir": run_dir}
-        outcome = run_connector(conn, run_request, timeout)
+        outcome = run_connector(conn, run_request, timeout, view)
         if record(conn, outcome, resume_job):
-            log(f"  break_on_error: chain stopped after {conn.name}")
+            view.chain_broken(conn.name, "break_on_error")
             break
+    view.chain_finished(all_ok)
     return all_ok

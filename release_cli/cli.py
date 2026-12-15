@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import os
 import sys
 from importlib import metadata
 from pathlib import Path
@@ -17,13 +18,9 @@ from release_cli.hooks import HookError, run_hooks
 from release_cli.init import InitError, initialize
 from release_cli.prompts import PromptError
 from release_cli.ui import (
-    GREEN,
-    _paint,
+    _paint,  # noqa: F401  (kept importable: tests read it from here)
     emit,
-    fail,
-    info,
     reset_mode,
-    result,
     set_mode,
 )
 from release_cli.versioning import (
@@ -35,6 +32,7 @@ from release_cli.versioning import (
     parse,
     plan,
 )
+from release_cli.view import View, choose
 
 HELP_EPILOG = """\
 hooks vs connectors:
@@ -179,48 +177,48 @@ def _preflight(planned_tags: list[str]) -> list[str]:
     return problems
 
 
-def _print_line_diff(before: str, after: str) -> None:
+def _print_line_diff(view: View, before: str, after: str) -> None:
     old_lines = before.splitlines()
     new_lines = after.splitlines()
     for idx, (old, new) in enumerate(zip(old_lines, new_lines, strict=False), start=1):
         if old != new:
-            info(f"- {idx}: {old}")
-            info(f"+ {idx}: {new}")
+            view.info(f"- {idx}: {old}")
+            view.info(f"+ {idx}: {new}")
     if len(new_lines) != len(old_lines):
-        info(f"(line count {len(old_lines)} -> {len(new_lines)})")
+        view.info(f"(line count {len(old_lines)} -> {len(new_lines)})")
 
 
-def _run_init(cwd: Path, ns: argparse.Namespace) -> Config:
+def _run_init(cwd: Path, ns: argparse.Namespace, view: View) -> Config:
     try:
         cfg, dirtied = initialize(
             cwd,
             tool=ns.tool,
             force=ns.force,
             defaults=ns.defaults,
-            log=info,
+            log=view.info,
         )
     except (InitError, AdapterError, ConfigError) as exc:
-        fail(str(exc))
+        view.release_failed(str(exc))
     if dirtied:
-        info("config written. commit .gitignore and/or release.toml, then re-run `release -rc`")
+        view.info("config written. commit .gitignore and/or release.toml, then re-run `release -rc`")
     return cfg
 
 
-def _ensure_config(cwd: Path, ns: argparse.Namespace) -> Config | None:
+def _ensure_config(cwd: Path, ns: argparse.Namespace, view: View) -> Config | None:
     try:
         cfg = load(cwd)
     except ConfigError as exc:
-        fail(str(exc))
+        view.release_failed(str(exc))
     if cfg is not None:
         return cfg
-    info("no .release or release.toml; running init")
-    cfg = _run_init(cwd, ns)
+    view.info("no .release or release.toml; running init")
+    cfg = _run_init(cwd, ns, view)
     try:
         dirty = gitops.porcelain()
     except gitops.GitError:
         return cfg
     if dirty:
-        info("working tree changed by init; not releasing in this run")
+        view.info("working tree changed by init; not releasing in this run")
         return None
     return cfg
 
@@ -242,23 +240,25 @@ def main(argv: list[str] | None = None) -> None:
         return
     ns = build_parser().parse_args(argv)
     set_mode(quiet=ns.quiet, as_json=ns.json)
+    view = choose(stdout=sys.stdout, stderr=sys.stderr, env=os.environ, as_json=ns.json, quiet=ns.quiet, dry_run=ns.dry_run)
     try:
-        _release(ns)
+        _release(ns, view)
     finally:
+        view.close()
         reset_mode()
 
 
-def _release(ns: argparse.Namespace) -> None:
+def _release(ns: argparse.Namespace, view: View) -> None:
     cwd = Path.cwd()
     if ns.force and not ns.init:
-        fail("--force is only valid with --init")
+        view.release_failed("--force is only valid with --init")
     if ns.init:
-        _run_init(cwd, ns)
+        _run_init(cwd, ns, view)
         return
     if not ns.rc and not ns.fv:
-        fail("Usage: release {-rc [base_version] | -fv}  or  release --init")
+        view.release_failed("Usage: release {-rc [base_version] | -fv}  or  release --init")
 
-    cfg = _ensure_config(cwd, ns)
+    cfg = _ensure_config(cwd, ns, view)
     if cfg is None:
         return
 
@@ -267,11 +267,12 @@ def _release(ns: argparse.Namespace) -> None:
     try:
         state = adapter.read(cwd, cfg)
         current = parse(state.version)
-        planned = _plan_release(current, ns, bump)
+        with view.paused():
+            planned = _plan_release(current, ns, bump)
     except (AdapterError, PlanError) as exc:
-        fail(str(exc))
+        view.release_failed(str(exc))
     except EOFError:
-        fail("no answer (stdin closed); run with --defaults to take each default")
+        view.release_failed("no answer (stdin closed); run with --defaults to take each default")
 
     release_ver = planned.release.format()
     snapshot_ver = planned.next_snapshot.format()
@@ -280,48 +281,45 @@ def _release(ns: argparse.Namespace) -> None:
     version_path = cwd / cfg.version_file
     original = version_path.read_text(encoding="utf-8") if version_path.is_file() else ""
 
-    info(_paint(GREEN, "DRY-RUN STARTING RELEASE" if ns.dry_run else "STARTING RELEASE"))
     on_hotfix = _hotfix_branch()
-    info(f"TOOL: {cfg.tool}")
-    info(f"CURRENT VERSION: {current.format()}")
-    info(f"PROJECT ARTIFACT: {artifact}")
-    info(f"RELEASE VERSION: {release_ver}")
-    info(f"NEXT SNAPSHOT: {snapshot_ver}")
-    info(f"TAGS: {', '.join(tags)}")
+    fields = [
+        ("TOOL", cfg.tool),
+        ("CURRENT VERSION", current.format()),
+        ("PROJECT ARTIFACT", artifact),
+        ("RELEASE VERSION", release_ver),
+        ("NEXT SNAPSHOT", snapshot_ver),
+        ("TAGS", ", ".join(tags)),
+    ]
     if on_hotfix and not ns.fv and current.rc is None and not bump and not ns.version:
-        info(f"HOTFIX BRANCH {on_hotfix}: a new series is a patch bump (use --minor or --major to override)")
-    if cfg.hooks:
-        for hook in cfg.hooks:
-            info(f"HOOK {hook.when}: {hook.cmd}")
-    else:
-        info("HOOKS: none")
+        fields.append((f"HOTFIX BRANCH {on_hotfix}", "a new series is a patch bump (use --minor or --major to override)"))
+    view.header(dry_run=ns.dry_run, fields=fields, hooks=[(hook.when, hook.cmd) for hook in cfg.hooks])
 
     summary = {"tool": cfg.tool, "artifact": artifact, "version": release_ver, "next_snapshot": snapshot_ver, "tags": tags}
     if ns.dry_run:
         dry_report: dict = {}
-        run_hooks(cfg.hooks, "before", defaults=False, skip=False, dry_run=True, log=info, ask=input)
+        run_hooks(cfg.hooks, "before", defaults=False, skip=False, dry_run=True, log=view.info, ask=input, view=view)
         preview_cfg_files = _preview_write(adapter, cwd, cfg, release_ver, artifact)
         if not preview_cfg_files:
-            fail("dry-run produced no version-file changes; aborting")
+            view.release_failed("dry-run produced no version-file changes; aborting")
         for rel, (before, after) in preview_cfg_files.items():
-            info(f"--- {rel} (release) ---")
-            _print_line_diff(before, after)
-        run_hooks(cfg.hooks, "after", defaults=False, skip=False, dry_run=True, log=info, ask=input)
+            view.info(f"--- {rel} (release) ---")
+            _print_line_diff(view, before, after)
+        run_hooks(cfg.hooks, "after", defaults=False, skip=False, dry_run=True, log=view.info, ask=input, view=view)
         if not ns.skip_connectors:
             try:
                 head = gitops.current_repo().sha
             except gitops.GitError:
                 head = "HEAD"
-            _post_push(cwd, cfg, release_ver, head, ns, dry_run=True, report=dry_report)
+            _post_push(cwd, cfg, release_ver, head, ns, view, dry_run=True, report=dry_report)
         failed = [name for name, entry in dry_report.get("connectors", {}).items() if entry["status"] != "ok"]
         if failed:
-            fail(f"dry-run: {', '.join(failed)} did not finish ok; nothing was tagged, pushed or published")
-        info("no files written")
+            view.release_failed(f"dry-run: {', '.join(failed)} did not finish ok; nothing was tagged, pushed or published")
+        view.info("no files written")
         problems = _preflight(tags)
         if problems:
-            fail("dry-run: the release would stop before the hooks:\n- " + "\n- ".join(problems))
-        info("PREFLIGHT: ok (clean tree, tags free, up to date with origin)")
-        result(f"dry-run ok: {artifact} {release_ver} (tags {', '.join(tags)})")
+            view.release_failed("dry-run: the release would stop before the hooks:\n- " + "\n- ".join(problems))
+        view.info("PREFLIGHT: ok (clean tree, tags free, up to date with origin)")
+        view.result(f"dry-run ok: {artifact} {release_ver} (tags {', '.join(tags)})")
         emit(
             {
                 **summary,
@@ -336,7 +334,7 @@ def _release(ns: argparse.Namespace) -> None:
 
     problems = _preflight(tags)
     if problems:
-        fail("\n- ".join(["cannot release:", *problems]))
+        view.release_failed("\n- ".join(["cannot release:", *problems]))
 
     start: gitops.RepoState | None = None
     tagged: list[str] = []
@@ -349,8 +347,9 @@ def _release(ns: argparse.Namespace) -> None:
             defaults=ns.defaults,
             skip=ns.skip_hooks,
             dry_run=False,
-            log=info,
+            log=view.info,
             ask=input,
+            view=view,
         )
         changed = adapter.write(
             cwd,
@@ -364,8 +363,9 @@ def _release(ns: argparse.Namespace) -> None:
             defaults=ns.defaults,
             skip=ns.skip_hooks,
             dry_run=False,
-            log=info,
+            log=view.info,
             ask=input,
+            view=view,
         )
         rel_names = [str(path.relative_to(cwd)) for path in changed]
         gitops.commit(rel_names, f"{TOOL_COMMIT_PREFIX} Prepare release {release_ver}")
@@ -387,40 +387,41 @@ def _release(ns: argparse.Namespace) -> None:
         if pushing and isinstance(exc, KeyboardInterrupt):
             on_origin = _on_origin(tags[0])
             if on_origin:
-                fail(f"interrupted after the push: {release_ver} is released. run the connectors: release connectors run {tags[0]}", 130)
+                view.release_failed(f"interrupted after the push: {release_ver} is released. run the connectors: release connectors run {tags[0]}", 130)
             if on_origin is None:
-                fail(
+                view.release_failed(
                     f"interrupted during the push and origin cannot be checked; {tags[0]} may already be there, so nothing "
                     "was rolled back. check `git ls-remote --tags origin`, then push or delete the local commits and tags",
                     130,
                 )
-        _rollback(version_path, original, start, tagged)
+        _rollback(view, version_path, original, start, tagged)
         if isinstance(exc, KeyboardInterrupt):
-            fail("interrupted; release rolled back (nothing was pushed to git)", 130)
+            view.release_failed("interrupted; release rolled back (nothing was pushed to git)", 130)
         if isinstance(exc, EOFError):
-            fail("no answer (stdin closed); rolled back. run with --defaults to take each default")
+            view.release_failed("no answer (stdin closed); rolled back. run with --defaults to take each default")
         if isinstance(exc, (HookError, gitops.GitError, OSError, AdapterError, PromptError)):
-            fail(f"{exc} (rolled back; nothing was pushed to git)")
+            view.release_failed(f"{exc} (rolled back; nothing was pushed to git)")
         raise
 
-    result(_paint(GREEN, "RELEASE") + f" {artifact}-{release_ver} " + _paint(GREEN, "FINISHED!"))
+    view.pushed(release_ver, tags)
+    view.released(artifact, release_ver, None)
     summary["sha"] = gitops.tag_commit(tags[0])
     if planned.release.rc is None:
         nxt = planned.next_snapshot
         nxt_start = f"{nxt.major}.{nxt.minor}.{nxt.patch + 1}" if on_hotfix else f"{nxt.major}.{nxt.minor + 1}.0"
-        info(f"left project at {snapshot_ver} (already released). next `release -rc` starts {nxt_start}-rc0")
+        view.info(f"left project at {snapshot_ver} (already released). next `release -rc` starts {nxt_start}-rc0")
         if on_hotfix:
-            info("REMINDER: " + hotfix.merge_back_reminder(on_hotfix))
+            view.info("REMINDER: " + hotfix.merge_back_reminder(on_hotfix))
 
     # Past the atomic push: nothing below may reset, delete, or move a tag.
     if ns.skip_connectors:
-        info("connectors skipped (--skip-connectors)")
+        view.info("connectors skipped (--skip-connectors)")
         emit({**summary, "ok": True, "dry_run": False, "connectors": {}})
         return
-    ok = _post_push(cwd, cfg, release_ver, summary["sha"], ns, dry_run=False)
+    ok = _post_push(cwd, cfg, release_ver, summary["sha"], ns, view, dry_run=False)
     saved = cx_state(cwd, tags[0])
     if not ok:
-        fail(
+        view.release_failed(
             f"release {release_ver} is pushed and its tags stay; a connector did not finish (see above to resume)",
             pushed=True, connectors=saved, **summary,
         )
@@ -435,7 +436,7 @@ def _on_origin(tag: str) -> bool | None:
         return None
 
 
-def _rollback(version_path: Path, original: str, start: gitops.RepoState | None, tagged: list[str]) -> None:
+def _rollback(view: View, version_path: Path, original: str, start: gitops.RepoState | None, tagged: list[str]) -> None:
     """Undo everything local before the push: tags, release commits, the version file."""
     for tag in tagged:
         gitops.delete_local_tag(tag)
@@ -444,7 +445,7 @@ def _rollback(version_path: Path, original: str, start: gitops.RepoState | None,
             gitops.reset_hard(start.sha)
             return
         except gitops.GitError as exc:
-            print(f"rollback: git reset --hard {start.sha} failed: {exc}", file=sys.stderr)
+            view.stderr_line(f"rollback: git reset --hard {start.sha} failed: {exc}")
     if version_path.is_file():
         version_path.write_text(original, encoding="utf-8")
 
@@ -456,16 +457,16 @@ def cx_state(cwd: Path, release_ver: str) -> dict[str, str]:
 
 
 def _post_push(
-    cwd: Path, cfg: Config, release_ver: str, sha: str, ns: argparse.Namespace, *, dry_run: bool, report: dict | None = None
+    cwd: Path, cfg: Config, release_ver: str, sha: str, ns: argparse.Namespace, view: View, *, dry_run: bool, report: dict | None = None
 ) -> bool:
     try:
-        return commands.post_push(cwd, cfg, release_ver, sha, defaults=ns.defaults, dry_run=dry_run, report=report)
+        return commands.post_push(cwd, cfg, release_ver, sha, defaults=ns.defaults, dry_run=dry_run, report=report, view=view)
     except (ChainInterrupted, KeyboardInterrupt):
         if dry_run:
-            fail("interrupted. nothing was tagged, pushed or published", 130)
-        fail(f"interrupted. the tags stay pushed. {commands.interrupted_hint(cwd, cfg.tags.primary(release_ver))}", 130, pushed=True, version=release_ver)
+            view.release_failed("interrupted. nothing was tagged, pushed or published", 130)
+        view.release_failed(f"interrupted. the tags stay pushed. {commands.interrupted_hint(cwd, cfg.tags.primary(release_ver))}", 130, pushed=True, version=release_ver)
     except (ConnectorError, ConfigError) as exc:
-        fail(f"{exc} (release {release_ver} tags are not touched)")
+        view.release_failed(f"{exc} (release {release_ver} tags are not touched)")
 
 
 def _preview_write(adapter, cwd: Path, cfg: Config, version: str, artifact: str) -> dict[str, tuple[str, str]]:
