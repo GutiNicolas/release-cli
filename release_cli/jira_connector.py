@@ -233,6 +233,8 @@ def _walk(jira: Jira, key: str, path: list[str], goal: int, version: str | None 
         if version and version not in [v.get("name") for v in issue["fields"].get("fixVersions") or []]:
             jira.call("PUT", f"/rest/api/3/issue/{quote(key)}", {"update": {"fixVersions": [{"add": {"name": version}}]}})
         at = _position(status, path)
+        if at < 0 and (status.get("statusCategory") or {}).get("key") == "done":
+            return entry("already", f"status {str(status.get('name') or 'unknown')!r} is done in Jira and not in status_path; left alone")
         while at < goal:  # every turn advances `at` or returns
             current = str(status.get("name") or "unknown")
             ahead = [(i, t) for t in jira.transitions(key) if at < (i := _position(t.get("to") or {}, path)) <= goal]

@@ -57,8 +57,11 @@ class FakeJira:
         self.html = False
         self.pad = 0
 
-    def add(self, key: str, status: str, summary: str = "does a thing", workflow: dict[str, list[dict[str, Any]]] | None = None) -> None:
-        self.issues[key] = {"key": key, "fields": {"summary": summary, "status": self._status(status), "fixVersions": []}}
+    def add(
+        self, key: str, status: str, summary: str = "does a thing", workflow: dict[str, list[dict[str, Any]]] | None = None, category: str | None = None
+    ) -> None:
+        current = {**self._status(status), **({"statusCategory": {"key": category}} if category else {})}
+        self.issues[key] = {"key": key, "fields": {"summary": summary, "status": current, "fixVersions": []}}
         self.workflows[key] = workflow or WORKFLOW
 
     def status(self, key: str) -> str:
@@ -457,6 +460,15 @@ def test_ticket_past_the_goal_is_left_alone_and_never_moved_backwards(jira: Fake
 
     assert {k: i["status"] for k, i in by_key(result).items()} == {"ABC-1": "already", "ABC-2": "warned"}
     assert jira.writes() == []
+
+
+@pytest.mark.parametrize("mode", ["fv", "rc"])
+def test_ticket_in_a_done_status_outside_the_path_is_left_alone(jira: FakeJira, tmp_path: Path, mode: str) -> None:
+    jira.add("ABC-1", "Cancelled", workflow={"Cancelled": [move("To Do"), move("Done")]}, category="done")
+    result = run_ok(jc.run(walk_req(tmp_path, ["ABC-1"], mode=mode, prior=deployed())))
+
+    assert by_key(result)["ABC-1"]["status"] == "already" and "done in Jira" in by_key(result)["ABC-1"]["reason"]
+    assert jira.moves == 0 and jira.status("ABC-1") == "Cancelled"
 
 
 def test_step_that_lands_backwards_stops_the_walk(jira: FakeJira, tmp_path: Path) -> None:
