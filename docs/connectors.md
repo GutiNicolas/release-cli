@@ -48,6 +48,7 @@ After the push, every enabled connector asks its questions first (Enter takes th
 
 On a final release the answers are shown once more, connector by connector, before anything runs, and the chain runs only on an explicit `y`: Enter (the default `n`) asks the questions again, because a final's connectors can offer production defaults (a deploy's environment, for one). Answers saved for the project are not asked again; change them with `release edit`. Ctrl-C stops with the tags pushed and nothing run: `release connectors run <tag>` starts over. Release candidates, `--defaults` and `--dry-run` skip this review; with stdin closed and no `--defaults` it fails without running anything.
 
+- On a release candidate with [`rc_status`](#status-path) set, `jira` waits for its deploy: when the deploy connector (`platform-deploy`, or `deploy_connector`) is enabled and comes later in the chain, `jira` is asked and run right after it, for that run only. The saved order does not change, `--dry-run` shows the same order and `--from` follows it. Finals keep the saved order.
 - `break_on_error = true` (default for installed connectors): a failure stops the chain.
 - `break_on_error = false` (default for `cursor-review`): the next connector runs and sees the failure.
 - `--dry-run` shows the connector questions and never runs them. `--skip-connectors` skips the whole phase.
@@ -56,6 +57,10 @@ On a final release the answers are shown once more, connector by connector, befo
 ## Resume
 
 Each run writes `~/.local/share/release/runs/{repo}/{tag}.json`: which connector ran, `ok` / `failed` / `interrupted`, its `result` and `job_id`. `release connectors status <tag>` prints it, plus any pending review job.
+
+`release connectors status <tag> --json` gives the same saved run as one JSON object, for scripts and agents; a failed or interrupted connector prints that command after its resume hint. `repo` and `tag` name the run (`tag` is the primary tag), `state_file` is the file above, and `connectors` maps each name to everything saved for it, `result` included, plus `resume` (the command) when it is not `ok`. With no saved run, `state_file` is `null`, `connectors` is `{}` and the command exits 0. Pending review jobs are only in the text output.
+
+Full logs go in `~/.local/share/release/runs/{repo}/{tag}/`, the `run_dir` of the [request](#writing-a-connector); `release undo` deletes it together with the saved run.
 
 The three typical cases:
 
@@ -204,14 +209,44 @@ The signature covers `checksums.txt` and the attestation covers each archive's o
 
 Optional, built in: `release connector add jira` (it stops the chain when it fails). The deploy platform refuses a prd deploy unless Jira already has the version `{artifact}-{X.Y.Z}` (for example `example-app-1.0.0`) released with its tickets delivered, so **`jira` must come before the deploy connector**: build, `jira`, deploy, `github-release`, `slack-notify`, `cursor-review`. `connector add jira` offers the position just before the first connector whose name contains `deploy`; check it with `release connector ls`. A project `order` in `.release` runs the connectors it leaves out after the ones it lists, so list `jira` there too. On a final, a chain where `jira` comes after the deploy connector (`platform-deploy`, or `deploy_connector` under `[connectors.jira]`) does not start: fix the order, then `release connectors run <tag>`. Jira Cloud only (REST v3, email and API token).
 
-Setup, once per machine: in `~/.config/release/release.toml` add `[jira]` with `base_url = "https://your-site.atlassian.net"` and `email = "you@example.com"`, then store the token with `release secret set jira-token`. Without them an RC skips the connector and says so; a final stops the chain before the deploy.
+Setup, once per machine: `release connector add jira` asks for the site (`https://your-site.atlassian.net`; plain `http` only on localhost) and the email of your Jira account, saves them as `base_url` and `email` under `[jira]` in `~/.config/release/release.toml`, and tells you to store the API token with `release secret set jira-token` (it never asks for the token itself). It asks only for what is missing, so running it again completes a partial setup; with `--defaults` it asks nothing and prints what is missing. Without them the connector is skipped and says so; in a repository with `project_key` set, a final stops the chain before the deploy instead.
 
-The tickets are the keys (`ABC-123`) found in the commits since the previous tag (for a final, since the previous final), the same range as `release notes`. They are shown as a checklist with their summary and status: every key of the project is ticked, other projects' keys are listed unticked. Enter accepts, `2 5` toggles, `+ABC-9` adds, `-ABC-9` removes. The first time in a project it also asks `project_key` and `delivered_transition` (the workflow transition to the delivered status, offered from what Jira allows) and saves them under `[connectors.jira]`; `qa_statuses` there (default `Code Review`, `Code Review Approved`) lists the statuses an RC expects.
+The tickets are the keys (`ABC-123`) found in the commits since the previous tag (for a final, since the previous final), the same range as `release notes`. They are shown as a checklist with their summary and status: every key of the project is ticked, other projects' keys are listed unticked. Enter accepts, `2 5` toggles, `+ABC-9` adds, `-ABC-9` removes. The first time in a project it also asks `project_key` and, unless a `status_path` is set (below), `delivered_transition` (the workflow transition to the delivered status, offered from what Jira allows), and saves them under `[connectors.jira]`; `qa_statuses` there (default `Code Review`, `Code Review Approved`) lists the statuses an RC expects.
 
-- **RC:** writes nothing and never blocks. Tickets whose status is not in `qa_statuses` are warned about.
-- **Final:** creates the Jira version if it is missing (an existing one is never renamed), sets it as fixVersion of every ticket, moves each ticket that is not yet delivered, then releases the version. No tickets, or a ticket that cannot be delivered, fails the connector: the version stays unreleased and the deploy does not run. Fix the ticket in Jira (or untick it) and run `release connectors run <tag> --from jira`; tickets already delivered are left alone.
+- **RC:** never blocks. Without `rc_status` (below) it writes nothing: tickets whose status is not in `qa_statuses` are warned about.
+- **Final:** asks first whether to update Jira (below). If so, it creates the Jira version if it is missing (an existing one is never renamed), sets it as fixVersion of every ticket, moves each ticket that is not yet delivered (with `status_path`, to its last status), then releases the version. No tickets, or a ticket that cannot be delivered, fails the connector: the version stays unreleased and the deploy does not run. Fix the ticket in Jira (or untick it) and run `release connectors run <tag> --from jira`; tickets already delivered are left alone.
 
-The result passed on as `prior["jira"]` is `{"mode", "jira_version", "released", "url", "issues": [{"key", "summary", "from", "to", "status", "reason"}]}`, with `status` one of `delivered`, `already`, `failed`, `warned`, `ok`.
+### Which repositories, and the question on a final
+
+`jira` settings can cover a whole machine, so each repository decides whether the connector applies to it:
+
+- With `project_key` set (`release edit config set jira project_key ABC`), Jira is mandatory: if it cannot be used (not configured, not answering, commits that cannot be read, an invalid `status_path`), an RC skips the connector and a final stops the chain.
+- Without it, the connector applies only when a key in the commits is a ticket that exists in Jira. Otherwise (no keys, keys such as `UTF-8` that are not tickets, or Jira cannot be used) it is skipped with the reason, asks nothing and blocks nothing. The first time it does apply, it asks `project_key` and saves it, which makes Jira mandatory from then on.
+
+Many finals never reach production, so a final first asks `update_jira` (default yes). On no, nothing else is asked, Jira is not called and the connector ends ok with `{"mode": "fv", "released": false, "issues": [], "reason"}` and no `jira_version`. A deploy platform that demands a released Jira version will then refuse that deploy. An RC is not asked.
+
+### Status path
+
+When one transition is not enough, list the statuses a ticket goes through, in order, and optionally the one a release candidate moves it to:
+
+```bash
+release edit config set jira status_path '["To Do", "In Progress", "In Review", "In Test", "Done"]'
+```
+
+```bash
+release edit config set jira rc_status 'In Test'
+```
+
+A final then walks each ticket to the last status of the list and `delivered_transition` is not used (nor asked). An entry is a status name (any case) or a status id; use ids when Jira translates the names to each account's language. From the ticket's current status it takes, among the transitions Jira offers, the one whose target is furthest ahead in the list, and repeats until the ticket is there. So a ticket whose workflow lacks some of the middle statuses skips them. It never moves a ticket backwards, and one already at or past the goal is left alone. A status that is not in the list counts as before its first entry, so a ticket in one (blocked, backlog) is moved too if Jira offers the transition: untick it if it must stay. The exception is a status Jira marks as done (such as Cancelled): that ticket is left alone.
+
+A ticket with no transition towards the goal, or whose transition requires a field without a default, is left where it got to: on a final it fails the connector (the version stays unreleased), on an RC it is a warning. Running the connector again continues from there. A `status_path` that is not a list of statuses, or an `rc_status` that is not in it, is reported with the command that fixes it; it skips the connector, and stops a final only where `project_key` is set.
+
+With `rc_status`, an RC moves the ticked tickets up to it, and only after the deploy connector earlier in the chain ended `SUCCESS`; so `jira` has to run after the deploy on that RC, or nothing moves and the result says why in `reason`. Settings under `[connectors.jira]`:
+
+- `deploy_connector`: the deploy to wait for (default `platform-deploy`). Set it to `''` to move the tickets with no deploy to wait for.
+- `rc_environment`: when set, that deploy must also have gone to this environment.
+
+The result passed on as `prior["jira"]` is `{"mode", "jira_version", "released", "url", "issues": [{"key", "summary", "from", "to", "status", "reason", "steps"}]}`, with `status` one of `delivered`, `already`, `failed`, `warned`, `ok`, and `steps` the statuses a ticket was walked through with `status_path`. A declined final has `reason` and neither `jira_version` nor `url`.
 
 ## slack-notify
 
@@ -228,7 +263,8 @@ Then, once per release, "Send the Slack notice?" (default yes). A missing secret
 
 A connector is a `release.connectors` entry point pointing at a zero-arg callable. release-cli runs it in a subprocess with the action (`questions` or `run`) as `argv[1]`, one JSON request on stdin, and expects one JSON object on stdout. Logs go to stderr and are shown live.
 
-- Request: `protocol`, `action`, `connector`, `repo`, `remote_url`, `repo_root`, `artifact`, `release_version`, `tag` (the primary tag), `tags`, `tag_format`, `sha`, `mode` (`rc`/`fv`), `dry_run`, `prior` (`{name: {status, result, error, job_id}}`), `config`, `resume_job_id`, `out_dir`; `run` adds `answers`.
+- Request: `protocol`, `action`, `connector`, `repo`, `remote_url`, `repo_root`, `artifact`, `release_version`, `tag` (the primary tag), `tags`, `tag_format`, `sha`, `mode` (`rc`/`fv`), `dry_run`, `prior` (`{name: {status, result, error, job_id}}`), `config`, `resume_job_id`, `out_dir`, `run_dir` (optional); `run` adds `answers`.
+- `run_dir` (optional): the absolute path of a folder release-cli created with mode 0700 for this repo and tag, where a connector may write files, such as full logs, with mode 0600. It is set only in a real `run`: `null` in `questions`, under `--dry-run` and when the folder cannot be created, and absent with an older release-cli, so a connector must work without it. Put the file's path and a short tail in `result`, not the whole log.
 - `questions` → `{"protocol": 1, "questions": [...], "applies": true, "timeout_seconds": 1860}`. Not for this project: `"applies": false, "reason": "..."` (skipped, exit 0). A prerequisite that **already finished** unsuccessfully (e.g. a resumed build that is not `SUCCESS`): `"applies": false, "blocked": true, "reason": "..."` (recorded `failed` with that reason, exit 1). The CLI asks every connector before any `run`, so `prior` in `questions` does not include connectors that will run in this same invocation. If that result is simply not there yet, return the questions; `run` receives the real `prior` and is where a missing or failed prerequisite is refused. Question types `bool`, `choice`, `text`, `int`, `multi`, with `default`, `default_when`, `when`, `persist`, `pattern` (text), `min`/`max` (int). 30 s timeout.
 - `multi` asks "pick from this list": `{"id": "issues", "type": "multi", "prompt": "...", "options": [{"value": "ABC-1", "label": "ABC-1 Fix login"}], "default": ["ABC-1"], "other": {"pattern": "[A-Z][A-Z0-9_]+-[0-9]+"}}`. `options` may be plain strings; `default` is a subset of the values (none if omitted); `other` (optional) lets the user add extra values matching `pattern`; `persist` must stay `none`. The answer in `run` is a list of strings: the picked options in option order, then the extras. In the terminal the user sees a numbered `[x]`/`[ ]` list: Enter accepts, `2 5` toggles, `+KEY` adds, `-KEY` removes. `--defaults` takes `default`.
 - `"dry_run": "safe"` in the `questions` answer says the connector can run under `release --dry-run`: it builds or renders into `out_dir` and changes nothing outside it (no upload, no publish, no push; a publishing connector only reports what it would send). Without it, a dry run only lists the questions, as before. See [Dry run with connectors](#dry-run-with-connectors).

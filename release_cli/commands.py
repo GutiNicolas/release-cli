@@ -14,8 +14,9 @@ import sys
 import urllib.request
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
-from release_cli import adapters, cursor_review, doctor, github_release, gitops, hotfix, prompts, update
+from release_cli import adapters, cursor_review, doctor, github_release, gitops, hotfix, jira_connector, prompts, update
 from release_cli import connectors as cx
 from release_cli import secrets as secret_store
 from release_cli.adapters.base import AdapterError
@@ -87,6 +88,7 @@ def build_parser() -> argparse.ArgumentParser:
     _defaults_flag(run)
     status = chsub.add_parser("status", help="show the saved state and review jobs of <tag>")
     status.add_argument("tag")
+    status.add_argument("--json", action="store_true", help="print the saved run, results included, as one JSON object")
 
     hook = sub.add_parser("hook", help="add a pre-push hook (shell command) to this project")
     hsub = hook.add_subparsers(dest="action", required=True)
@@ -153,7 +155,7 @@ def main(argv: list[str]) -> None:
             if ns.action == "run":
                 connectors_run(ns.tag, start=ns.start, only=ns.only, defaults=ns.defaults, dry_run=ns.dry_run)
             else:
-                connectors_status(ns.tag)
+                connectors_status(ns.tag, as_json=ns.json)
         elif ns.command == "update":
             update_command(ns)
         elif ns.command == "status":
@@ -329,6 +331,50 @@ def register(
     return added
 
 
+def _jira_url_error(raw: str) -> str | None:
+    """The rule `jira_connector.client` applies, checked at the prompt instead of at the first release."""
+    try:
+        url = urlparse(raw)
+        host = url.hostname
+    except ValueError:
+        host = None
+    if host and (url.scheme == "https" or (url.scheme == "http" and host in jira_connector.LOCAL_HOSTS)):
+        return None
+    return "enter an https:// URL (http only on localhost)"
+
+
+JIRA_SETTINGS = (
+    ("base_url", "Jira site URL (e.g. https://your-site.atlassian.net)", _jira_url_error),
+    ("email", "Email of your Jira account", lambda _v: None),
+)
+
+
+def _setup_jira(*, defaults: bool, ask: prompts.Ask) -> None:
+    """Ask for what `[jira]` in release.toml lacks. The token is never asked here: only the command that stores it."""
+    data = cx.load_release_toml()
+    table = data.get("jira", {})
+    if not isinstance(table, dict):
+        raise ConfigError(f"{cx.release_toml_path()}: [jira] must be a table")
+    missing = [s for s in JIRA_SETTINGS if not str(table.get(s[0]) or "").strip()]
+    try:
+        while missing and not defaults:
+            key, question, validate = missing[0]
+            data.setdefault("jira", {})[key] = prompts.ask_text(question, ask=ask, validate=validate)
+            cx.save_release_toml(data)  # each answer is kept, also when stdin closes before the next one
+            info(f"jira.{key} saved in {cx.release_toml_path()}")
+            missing.pop(0)
+    except EOFError:
+        pass
+    if missing:
+        warn(f"jira: {' and '.join(s[0] for s in missing)} not set; add under [jira] in {cx.release_toml_path()}")
+    try:
+        token = secret_store.get(jira_connector.TOKEN_SECRET)
+    except secret_store.SecretError:
+        token = None
+    if not token:
+        info(f"jira: store the API token with: release secret set {jira_connector.TOKEN_SECRET}")
+
+
 def connector_add(target: str, *, defaults: bool, ask: prompts.Ask = input) -> None:
     g = cx.load_global()
     if target in cx.BUILTINS:
@@ -341,6 +387,8 @@ def connector_add(target: str, *, defaults: bool, ask: prompts.Ask = input) -> N
         register(g, [target], base, break_default=target == "jira", defaults=defaults, ask=ask, position=position)
         cx.save_global(g)
         info(f"{target}: built in, order {g['order'].index(target) + 1}")
+        if target == "jira":
+            _setup_jira(defaults=defaults, ask=ask)
         return
     url, ref = split_target(target)
     sha = resolve_sha(url, ref)
@@ -438,6 +486,7 @@ def post_push(
         info("CONNECTORS: none")
         return True
     context = cx.build_context(cwd, gitops.remote_url(), cfg.tags, release_version, sha)
+    conns = cx.rc_order(conns, context, log=info)
     state = cx.load_state(context["repo"], context["tag"]) or cx.new_state(context)
     state.update({k: v for k, v in context.items() if k != "protocol"})
     saved = state.setdefault("connectors", {})
@@ -512,12 +561,25 @@ def interrupted_hint(cwd: Path, tag: str) -> str:
     return f"no connector ran yet; run them: release connectors run {tag}"
 
 
-def connectors_status(tag: str) -> None:
+def connectors_status(tag: str, *, as_json: bool = False) -> None:
     cwd = Path.cwd()
     cfg = _require_project(cwd)
     _version, version = _version_and_primary(cfg, tag)  # runs are saved under the primary tag
     repo = cx.repo_name(gitops.remote_url(), cwd)
     state = cx.load_state(repo, version)
+    if as_json:
+        saved = (state or {}).get("connectors", {})
+        data = {
+            "repo": repo,
+            "tag": version,
+            "state_file": None if state is None else str(cx.state_path(repo, version)),
+            "connectors": {
+                name: entry | ({"resume": cx.resume_hint(version, name)} if entry.get("status") != "ok" else {})
+                for name, entry in saved.items()
+            },
+        }
+        print(json.dumps(data, indent=2))
+        return
     if state is None:
         info(f"no connector runs saved for {repo} {version}")
     else:
@@ -657,6 +719,14 @@ def undo(cwd: Path, tag: str, *, force: bool, ask: prompts.Ask = input) -> None:
     if cursor_review.cancel(repo, primary):
         info("cancelled the pending cursor-review")
     cx.state_path(repo, primary).unlink(missing_ok=True)
+    try:
+        logs = cx.run_dir_path(repo, primary)
+    except ValueError as exc:
+        warn(f"not deleting the run folder: {exc}")
+    else:
+        shutil.rmtree(logs, ignore_errors=True)
+        if logs.exists():
+            warn(f"could not delete {logs}; remove it yourself")
     info(f"deleted the tags of {version}. if a GitHub Release or a deploy was made from it, remove that too (e.g. gh release delete {primary})")
 
 
@@ -709,7 +779,7 @@ def hook_add(cwd: Path, *, when: str, cmd: str | None, url: str | None, default:
 # ---------- edit ----------
 
 EDIT_HELP = """\
-commands (values: y/n for flags, anything else as text):
+commands (values: y/n for flags, '["A", "B"]' in quotes for a list, anything else as text):
   show
   hook add before|after <cmd...>        hook rm <n>        hook move <n> <to>
   hook set <n> when|cmd|enabled|default <value>
@@ -733,7 +803,23 @@ def _flag(value: str) -> bool:
 
 
 def _scalar(value: str) -> Any:
+    """true/false become bools and a JSON array of strings a list; anything else is kept as typed."""
+    try:
+        parsed = json.loads(value)
+    except ValueError:
+        parsed = None
+    if isinstance(parsed, list) and all(isinstance(v, str) for v in parsed):
+        return parsed
     return {"true": True, "false": False}.get(value.lower(), value)
+
+
+def _refuse_list(name: str, key: str, value: Any) -> None:
+    """Keys release-cli itself reads as one value."""
+    if not isinstance(value, list):
+        return
+    registry = any(k.table == name and k.name == key for k in update.REGISTRY)
+    if key == "timeout_seconds" or registry or key in cx.BUILTIN_CONFIG.get(name, {}):
+        raise ConfigError(f"{name}.{key} takes one value, not a list")
 
 
 def show(cwd: Path) -> None:
@@ -797,7 +883,9 @@ def edit_command(cwd: Path, words: list[str], *, ask: prompts.Ask = input) -> No
     elif head == ["connector", "set"] and len(words) == 5 and words[3] in ("enabled", "break_on_error"):
         _set_connector_flag(cwd, words[2], words[3], _flag(words[4]), project=project)
     elif head == ["config", "set"] and len(words) >= 5:
-        set_connector_value(cwd, words[2], words[3], _scalar(" ".join(words[4:])), name=TEAM_NAME if team else LOCAL_NAME)
+        value = _scalar(" ".join(words[4:]))
+        _refuse_list(words[2], words[3], value)
+        set_connector_value(cwd, words[2], words[3], value, name=TEAM_NAME if team else LOCAL_NAME)
         info(f"{words[2]}.{words[3]} saved in {TEAM_NAME if team else LOCAL_NAME}")
     elif head == ["config", "unset"] and len(words) == 4:
         update_file(cwd, TEAM_NAME if team else LOCAL_NAME, lambda d: d.get("connectors", {}).get(words[2], {}).pop(words[3], None))
@@ -863,6 +951,7 @@ def _set_connector_flag(cwd: Path, name: str, key: str, value: bool, *, project:
 
 
 def _global_set(name: str, key: str, value: Any) -> None:
+    _refuse_list(name, key, value)
     if name == "cursor-review" and key == "surface" and value not in cursor_review.SURFACES:
         raise ConfigError(f"surface must be {' or '.join(cursor_review.SURFACES)}, got {value!r}")
     if name == "cursor-review" and key == "open_folder" and str(value).strip() and not Path(str(value)).expanduser().is_dir():

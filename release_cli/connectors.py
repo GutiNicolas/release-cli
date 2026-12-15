@@ -748,6 +748,32 @@ def state_path(repo: str, tag: str) -> Path:
     return runs_dir() / repo / f"{tag}.json"
 
 
+def run_dir_path(repo: str, tag: str) -> Path:
+    """Where the connectors of one run may leave files (full logs); `release undo` deletes it."""
+    if repo in ("", ".", "..") or "/" in repo or "\\" in repo:
+        raise ValueError(f"repo name {repo!r} cannot name a run folder")
+    base = runs_dir().absolute()
+    path = base / repo / tag
+    if not path.resolve().is_relative_to(base.resolve()):
+        raise ValueError(f"run folder {path} is outside {base}")
+    return path
+
+
+def _make_run_dir(repo: str, tag: str, alert: Callable[[str], None]) -> str | None:
+    try:
+        path = run_dir_path(repo, tag)
+    except ValueError as exc:
+        alert(f"warning: cannot create a run folder ({exc}); connectors get no run_dir")
+        return None
+    try:
+        path.mkdir(parents=True, exist_ok=True)
+        path.chmod(0o700)  # mkdir's mode is cut by the umask and ignored when the folder exists
+    except OSError as exc:
+        alert(f"warning: cannot create {path} ({exc.strerror or exc}); connectors get no run_dir")
+        return None
+    return str(path)
+
+
 def load_state(repo: str, tag: str) -> dict[str, Any] | None:
     path = state_path(repo, tag)
     if not path.is_file():
@@ -784,6 +810,22 @@ def jira_after_deploy(conns: list[Connector]) -> str | None:
     if deploy in names and names.index(deploy) < names.index("jira"):
         return f"jira runs after {deploy}, so the deploy would reach prd before Jira has the version released"
     return None
+
+
+def rc_order(conns: list[Connector], context: dict[str, Any], log: Callable[[str], None]) -> list[Connector]:
+    """This run's chain. On a release candidate with `rc_status`, `jira` moves tickets only once the deploy
+    succeeded, so a `jira` that comes before its deploy connector goes right after it."""
+    jira = next((c for c in conns if c.name == "jira" and c.enabled), None)
+    if context.get("mode") != "rc" or jira is None or not jira.config.get("rc_status"):
+        return conns
+    deploy = jira.config.get("deploy_connector")
+    deploy = "platform-deploy" if deploy is None else str(deploy)  # "" means there is no deploy to wait for
+    at = conns.index(jira)
+    after = next((i for i, c in enumerate(conns) if c.name == deploy and c.enabled), None)
+    if after is None or after <= at:
+        return conns
+    log(f"jira runs after {deploy} on this release candidate, so tickets move once the deploy has finished")
+    return [*conns[:at], *conns[at + 1 : after + 1], jira, *conns[after + 1 :]]
 
 
 def _shown(value: Any) -> str:
@@ -895,6 +937,7 @@ def run_chain(
             alert("  dry-run: nothing was tagged, pushed or published")
         else:
             alert(f"  the tag {tag} stays pushed. resume: {resume_hint(tag, conn.name)}")
+            alert(f"  details: release connectors status {tag} --json")
         if outcome.ctrl_c:
             raise ChainInterrupted(conn.name)
         return outcome.status != "ok" and conn.break_on_error
@@ -921,6 +964,7 @@ def run_chain(
                 "config": dict(conn.config),
                 "resume_job_id": resume_job,
                 "out_dir": None,
+                "run_dir": None,
             }
             log(f"CONNECTOR {conn.name}" + (f" (resuming job {resume_job})" if resume_job else ""))
             try:
@@ -971,6 +1015,7 @@ def run_chain(
         if report is not None:
             report["dir"] = str(out_dir)
         log(f"DRY-RUN DIR: {out_dir}")
+    run_dir = _make_run_dir(context["repo"], tag, alert) if ready and not dry_run else None
 
     for conn in conns:
         if conn.name in early:
@@ -984,7 +1029,7 @@ def run_chain(
             continue
         request, answers, timeout, resume_job = planned
         log(f"running {conn.name}" + (f" (resuming job {resume_job})" if resume_job else ""))
-        run_request = {**request, "action": "run", "answers": answers, "out_dir": str(out_dir) if out_dir else None}
+        run_request = {**request, "action": "run", "answers": answers, "out_dir": str(out_dir) if out_dir else None, "run_dir": run_dir}
         outcome = run_connector(conn, run_request, timeout)
         if record(conn, outcome, resume_job):
             log(f"  break_on_error: chain stopped after {conn.name}")

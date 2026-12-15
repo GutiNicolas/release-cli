@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import os
+import stat
 import sys
 from pathlib import Path
 from typing import Any
@@ -45,12 +47,20 @@ def calls(project: Path) -> list[dict[str, Any]]:
     return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()] if path.is_file() else []
 
 
-def run(project: Path, answers: list[str] | None = None, *, defaults: bool = False, dry_run: bool = False) -> tuple[bool, dict[str, Any]]:
+def run(
+    project: Path,
+    answers: list[str] | None = None,
+    *,
+    defaults: bool = False,
+    dry_run: bool = False,
+    version: str = "1.5.0-rc0",
+    start: str | None = None,
+) -> tuple[bool, dict[str, Any]]:
     cfg = load(project)
     assert cfg is not None
     replies = iter(answers or [])
-    ok = commands.post_push(project, cfg, "1.5.0-rc0", "abc123", defaults=defaults, dry_run=dry_run, ask=lambda _p: next(replies))
-    state = connectors.load_state(project.name, "1.5.0-rc0") or {}
+    ok = commands.post_push(project, cfg, version, "abc123", defaults=defaults, dry_run=dry_run, start=start, ask=lambda _p: next(replies))
+    state = connectors.load_state(project.name, version) or {}
     return ok, state.get("connectors", {})
 
 
@@ -420,3 +430,118 @@ def test_interrupt_hint_points_to_run_when_nothing_ran(project: Path) -> None:
     install_fakes(("a", "echo"))
     run(project)
     assert commands.interrupted_hint(project, "1.5.0-rc0") == "see: release connectors status 1.5.0-rc0"
+
+
+def mode_of(path: str) -> int:
+    return stat.S_IMODE(os.stat(path).st_mode)
+
+
+def test_run_dir_is_a_private_folder_given_only_to_a_real_run(project: Path) -> None:
+    install_fakes(("a", "safe"))
+    folder = connectors.run_dir_path(project.name, "1.5.0-rc0")
+    run(project, dry_run=True)
+    assert not folder.exists()
+    assert [c["request"]["run_dir"] for c in calls(project)] == [None, None]
+    folder.mkdir(parents=True)
+    folder.chmod(0o755)
+    run(project)
+    assert [c["request"]["run_dir"] for c in calls(project)[2:]] == [None, str(folder)]
+    assert folder.is_absolute() and mode_of(str(folder)) == 0o700
+
+
+@pytest.mark.parametrize("repo", ["..", ".", "", "a/b", "a\\b"])
+def test_run_dir_refuses_a_repo_name_that_leaves_the_runs_folder(repo: str, capsys: pytest.CaptureFixture[str]) -> None:
+    with pytest.raises(ValueError):
+        connectors.run_dir_path(repo, "1.5.0-rc0")
+    assert connectors._make_run_dir(repo, "1.5.0-rc0", print) is None
+    assert "cannot create" in capsys.readouterr().out
+
+
+def test_run_dir_unwritable_warns_and_the_connector_still_runs(project: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    install_fakes(("a", "echo"))
+    folder = connectors.run_dir_path(project.name, "1.5.0-rc0")
+    folder.parent.mkdir(parents=True)
+    folder.write_text("a file where the folder goes", encoding="utf-8")
+    ok, state = run(project)
+    assert ok and state["a"]["status"] == "ok"
+    assert run_requests(project)[0]["run_dir"] is None
+    assert f"cannot create {folder}" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("behavior", ["fail", "interrupt"])
+def test_details_line_follows_the_resume_hint_except_on_a_dry_run(project: Path, capsys: pytest.CaptureFixture[str], behavior: str) -> None:
+    install_fakes(("a", behavior))
+    run(project)
+    lines = capsys.readouterr().out.splitlines()
+    resume = next(i for i, line in enumerate(lines) if "resume: release connectors run" in line)
+    assert lines[resume + 1].strip() == "details: release connectors status 1.5.0-rc0 --json"
+    install_fakes(("a", "safe-fail"))
+    run(project, dry_run=True)
+    out = capsys.readouterr().out
+    assert "a: failed" in out and "details:" not in out
+
+
+RC_JIRA = {"config": {"rc_status": "In Test"}}
+
+
+def ran(project: Path) -> list[str]:
+    return [r["connector"] for r in run_requests(project)]
+
+
+@pytest.mark.parametrize("deploy, extra", [("platform-deploy", {}), ("ship", {"deploy_connector": "ship"})])
+def test_rc_order_runs_jira_after_its_deploy(project: Path, capsys: pytest.CaptureFixture[str], deploy: str, extra: dict[str, str]) -> None:
+    jira = {"config": {**RC_JIRA["config"], **extra}}
+    install_fakes(("jira", "echo"), ("build", "echo"), (deploy, "echo"), ("notify", "echo"), jira=jira)
+    ok, _ = run(project)
+    order = ["build", deploy, "jira", "notify"]
+    assert ok and ran(project) == order
+    assert run_requests(project, "jira")[0]["prior"][deploy]["result"]["by"] == deploy
+    assert capsys.readouterr().out.count(f"jira runs after {deploy}") == 1
+
+    (project / "calls.jsonl").unlink()
+    run(project, dry_run=True)
+    assert [c["request"]["connector"] for c in calls(project)] == order
+
+
+def test_rc_resume_from_jira_has_the_saved_deploy_and_from_the_deploy_runs_jira(project: Path) -> None:
+    install_fakes(("jira", "echo"), ("platform-deploy", "echo"), jira=RC_JIRA)
+    run(project)
+    (project / "calls.jsonl").unlink()
+    run(project, start="jira")
+    assert ran(project) == ["jira"]
+    assert run_requests(project)[0]["prior"]["platform-deploy"]["result"]["by"] == "platform-deploy"
+    (project / "calls.jsonl").unlink()
+    run(project, start="platform-deploy")
+    assert ran(project) == ["platform-deploy", "jira"]
+
+
+@pytest.mark.parametrize(
+    "names, flags",
+    [
+        (["jira", "platform-deploy"], {"jira": {"config": {}}}),
+        (["jira", "platform-deploy"], {"jira": RC_JIRA, "platform_deploy": {"enabled": False}}),
+        (["jira", "notify"], {"jira": RC_JIRA}),
+        (["jira", "platform-deploy"], {"jira": {"config": {**RC_JIRA["config"], "deploy_connector": ""}}}),
+        (["platform-deploy", "notify", "jira"], {"jira": RC_JIRA}),
+    ],
+    ids=["no-rc_status", "deploy-disabled", "deploy-absent", "no-deploy_connector", "jira-already-after"],
+)
+def test_rc_unchanged_order(project: Path, capsys: pytest.CaptureFixture[str], names: list[str], flags: dict[str, Any]) -> None:
+    install_fakes(*((name, "echo") for name in names), **flags)
+    ok, _ = run(project)
+    enabled = [n for n in names if flags.get(n.replace("-", "_"), {}).get("enabled", True)]
+    assert ok and ran(project) == enabled
+    assert "jira runs after" not in capsys.readouterr().out
+
+
+def test_rc_deploy_failed_stops_the_chain_before_jira(project: Path) -> None:
+    install_fakes(("jira", "echo"), ("platform-deploy", "fail"), jira=RC_JIRA)
+    ok, state = run(project)
+    assert not ok and "jira" not in state
+    assert ran(project) == ["platform-deploy"]
+
+
+def test_final_with_rc_status_keeps_jira_before_the_deploy(project: Path) -> None:
+    install_fakes(("jira", "echo"), ("platform-deploy", "echo"), jira=RC_JIRA)
+    ok, _ = run(project, defaults=True, version="1.5.0")
+    assert ok and ran(project) == ["jira", "platform-deploy"]
