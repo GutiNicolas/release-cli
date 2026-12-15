@@ -1,0 +1,322 @@
+"""LiveView: the chain states against a fake terminal, and real runs on a pseudo-terminal."""
+
+from __future__ import annotations
+
+import json
+import re
+import sys
+import threading
+import time
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from release_cli.connectors import Outcome
+from release_cli.live_view import LiveView
+from release_cli.view import PlainView, choose
+from tests.test_live import FakeStream, Screen
+
+SGR = re.compile(r"\x1b\[[0-9;]*m")
+
+
+class Clock:
+    def __init__(self) -> None:
+        self.t = 1000.0
+
+    def __call__(self) -> float:
+        return self.t
+
+
+def make(width: int = 100) -> tuple[LiveView, FakeStream, Clock]:
+    out, clock = FakeStream(), Clock()
+    # a slow ticker: the tests draw by hand, the thread only has to exist and stop cleanly
+    return LiveView(out, clock=clock, sleep=lambda _d: time.sleep(0.05), columns=lambda: width), out, clock
+
+
+def shown(out: FakeStream) -> list[str]:
+    """What the terminal shows at the end, colours removed."""
+    return Screen(SGR.sub("", out.getvalue())).visible()
+
+
+def ok(**result: Any) -> Outcome:
+    return Outcome(status="ok", result=result)
+
+
+def fail(error: str = "FAILURE", **result: Any) -> Outcome:
+    return Outcome(status="failed", error=error, result=result)
+
+
+def failed(view: LiveView, name: str, outcome: Outcome) -> None:
+    view.connector_failed(name, outcome, tag="example-app-1.5.0-rc0", resume_command="release connectors run 1.5.0-rc0 --from x", dry_run=False)
+
+
+# ---------- the chain states ----------
+
+
+def test_done_row_is_one_quiet_line_without_its_stages() -> None:
+    view, out, clock = make()
+    view.connector_started("demo-build", None)
+    view.connector_progress("demo-build", {"text": "build #23", "stages": [{"name": "Build", "status": "ok"}, {"name": "Deploy", "status": "running"}]})
+    clock.t += 122
+    view.connector_done("demo-build", ok())
+    view.chain_finished(True)
+    assert shown(out) == ["✓ demo-build  2m02s  build #23"]
+
+
+def test_running_row_shows_its_detail_its_stages_and_its_own_clock() -> None:
+    view, out, clock = make()
+    view.connector_started("demo-deploy", None)
+    view.connector_progress("demo-deploy", {"text": "deploying", "stages": [{"name": "Build", "status": "ok"}, {"name": "Deploy", "status": "running"}, {"name": "Verify", "status": "pending"}]})
+    clock.t += 70
+    view._block.draw()
+    lines = shown(out)
+    assert re.fullmatch(r"[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏] demo-deploy  1m10s  deploying", lines[0])
+    assert re.fullmatch(r" +✓ Build  [⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏] Deploy  · Verify", lines[1])
+    view.close()
+    assert Screen(SGR.sub("", out.getvalue())).cursor_visible
+
+
+def test_detail_is_the_latest_thing_said_a_snapshot_without_text_keeps_it() -> None:
+    view, out, _ = make()
+    view.connector_started("demo-deploy", None)
+    view.connector_line("demo-deploy", "compiling\n")
+    view.connector_progress("demo-deploy", {"text": "build #23"})
+    view.connector_progress("demo-deploy", {"stages": [{"name": "Build", "status": "running"}]})
+    assert view._state.rows["demo-deploy"].detail == "build #23"
+    view.connector_line("demo-deploy", "uploading\x1b[31m red\n")  # an ordinary line after a snapshot wins; control codes go
+    assert view._state.rows["demo-deploy"].detail == "uploading red"
+    view.close()
+
+
+def test_skipped_connectors_are_grouped_by_reason_after_the_rows() -> None:
+    view, out, _ = make()
+    view.connector_skipped("go-build", "no go.mod")
+    view.connector_skipped("sign", "no go.mod")
+    view.connector_skipped("homebrew-tap", "no go.mod")
+    view.connector_skipped("sign", "no go.mod")  # a re-ask after a "no" at the review does not repeat it
+    view.connector_skipped("slack", None)
+    view.connector_started("demo-build", None)
+    view.connector_done("demo-build", ok())
+    view.chain_finished(True)
+    lines = shown(out)
+    assert lines[0].startswith("✓ demo-build")
+    assert lines[1:] == ["– skipped  go-build, sign, homebrew-tap (no go.mod)", "– skipped  slack"]
+
+
+def test_status_skipped_in_the_result_shows_a_dash_and_joins_the_skips() -> None:
+    view, out, _ = make()
+    view.connector_started("demo-publish", None)
+    view.connector_done("demo-publish", ok(status="SKIPPED", reason="nothing to publish"))
+    view.connector_skipped("sign", "nothing to publish")
+    view.chain_finished(True)
+    assert shown(out) == ["– skipped  sign, demo-publish (nothing to publish)"]
+
+
+def test_github_release_done_row_shows_its_url() -> None:
+    view, out, _ = make()
+    view.connector_started("github-release", None)
+    view.connector_line("github-release", "creating release\n")
+    view.connector_done("github-release", ok(url="https://example.com/releases/1.5.0"))
+    view.chain_finished(True)
+    assert shown(out)[0].endswith("github-release  0s  https://example.com/releases/1.5.0")
+
+
+def test_failed_row_keeps_stages_marks_the_broken_one_and_prints_the_tail_and_log(capsys: pytest.CaptureFixture[str]) -> None:
+    view, out, clock = make()
+    view.connector_started("demo-deploy", None)
+    view.connector_progress("demo-deploy", {"text": "deploying", "stages": [{"name": "Build", "status": "ok"}, {"name": "Deploy", "status": "pending"}]})
+    for i in range(8):
+        view.connector_line("demo-deploy", f"step {i}\n")
+    clock.t += 5
+    failed(view, "demo-deploy", fail("deploy failed", failed_stage="Deploy", log_file="/tmp/demo-deploy.log"))
+    lines = shown(out)
+    assert lines[0].startswith("✗ demo-deploy  5s")
+    assert "✓ Build" in lines[1] and "✗ Deploy" in lines[1]
+    assert [ln.strip() for ln in lines[2:7]] == [f"step {i}" for i in range(3, 8)]  # the last five
+    assert lines[7].strip() == "log  /tmp/demo-deploy.log"
+    raw = out.getvalue()
+    assert "\x1b[31m✗ Deploy" in raw or "\x1b[31m Deploy" in raw  # the broken stage is red
+    plain = capsys.readouterr().out
+    assert plain.count("demo-deploy: failed: deploy failed") == 1  # the explanation text is printed once, below the block
+    assert "resume: release connectors run 1.5.0-rc0 --from x" in plain
+
+
+def test_a_stage_running_when_the_connector_died_is_the_broken_one() -> None:
+    view, out, _ = make()
+    view.connector_started("demo-deploy", None)
+    view.connector_progress("demo-deploy", {"stages": [{"name": "Build", "status": "ok"}, {"name": "Deploy", "status": "running"}]})
+    failed(view, "demo-deploy", fail("deploy failed"))
+    assert "✗ Deploy" in shown(out)[1]
+
+
+def test_warning_lines_stay_under_their_row_in_yellow_after_the_connector_ends() -> None:
+    view, out, _ = make()
+    view.connector_started("demo-build", None)
+    view.connector_line("demo-build", "warning: cache is cold\n")
+    view.connector_done("demo-build", ok())
+    view.chain_finished(True)
+    assert shown(out)[1].strip() == "warning: cache is cold"
+    assert "\x1b[33m    warning: cache is cold" in out.getvalue()
+
+
+def test_no_progress_still_gets_a_running_row_with_its_latest_line_and_a_failed_row_with_its_tail(capsys: pytest.CaptureFixture[str]) -> None:
+    view, out, _ = make()
+    view.connector_started("demo-build", None)
+    view.connector_line("demo-build", "compiling\n")
+    view._block.draw()
+    assert shown(out)[0].endswith("demo-build  0s  compiling")
+    view.connector_line("demo-build", "kaput\n")
+    failed(view, "demo-build", fail("run exited 3; stderr tail: kaput"))
+    lines = shown(out)
+    assert lines[0].startswith("✗ demo-build")
+    assert [ln.strip() for ln in lines[1:]] == ["compiling", "kaput"]
+    assert "demo-build: failed: run exited 3" in capsys.readouterr().out
+
+
+def test_an_interrupted_row_has_its_own_glyph_and_the_line_is_left_clean() -> None:
+    view, out, _ = make()
+    view.connector_started("demo-deploy", None)
+    failed(view, "demo-deploy", Outcome(status="interrupted", error="interrupted by Ctrl-C", ctrl_c=True))
+    view.interrupted("interrupted. the tag stays.")
+    screen = Screen(SGR.sub("", out.getvalue()))
+    assert screen.visible()[0].startswith("! demo-deploy")
+    assert screen.cursor_visible and screen.col == 0
+
+
+def test_a_chain_that_ends_mid_row_leaves_no_spinner_and_no_thread() -> None:
+    view, out, _ = make()
+    view.connector_started("demo-deploy", None)
+    view.close()  # an exception elsewhere: close() runs on every exit path
+    assert shown(out)[0].startswith("! demo-deploy")
+    assert Screen(SGR.sub("", out.getvalue())).cursor_visible
+    assert not [t for t in threading.enumerate() if t.name == "release-live"]
+    view.close()  # and is safe to call again
+
+
+def test_text_events_pause_the_block_so_a_line_never_lands_inside_it(capsys: pytest.CaptureFixture[str]) -> None:
+    view, out, _ = make()
+    view.connector_started("demo-build", None)
+    view.alert("something to say")
+    assert capsys.readouterr().out == "something to say\n"
+    view._block.draw()
+    assert shown(out)[0].endswith("demo-build  0s")
+    view.close()
+
+
+# ---------- a render error falls back to plain ----------
+
+
+def test_fallback_a_render_error_switches_the_rest_of_the_run_to_plain_with_one_notice(capsys: pytest.CaptureFixture[str]) -> None:
+    calls = {"n": 0}
+
+    def columns() -> int:
+        calls["n"] += 1
+        if calls["n"] > 3:
+            raise OSError("terminal went away")
+        return 100
+
+    out, clock = FakeStream(), Clock()
+    view = LiveView(out, clock=clock, sleep=lambda _d: time.sleep(0.05), columns=columns)
+    view.connector_started("demo-build", None)
+    view.connector_progress("demo-build", {"text": "x"})
+    view.connector_done("demo-build", ok())  # the draw in here raises
+    view.connector_started("demo-deploy", None)
+    view.connector_line("demo-deploy", "uploading\n")
+    view.connector_done("demo-deploy", ok())
+    view.chain_finished(True)
+    view.close()
+    printed = capsys.readouterr()
+    assert printed.out.splitlines() == ["running demo-deploy", "demo-deploy: ok"]  # demo-build was drawn, then the view went off
+    assert "[demo-deploy] uploading" in printed.err
+    assert SGR.sub("", out.getvalue()).count("live view off") == 1
+    assert Screen(SGR.sub("", out.getvalue())).cursor_visible
+    assert not [t for t in threading.enumerate() if t.name == "release-live"]
+
+
+def test_fallback_the_ticker_thread_failing_also_ends_in_plain_text(capsys: pytest.CaptureFixture[str]) -> None:
+    calls = {"n": 0}
+
+    def columns() -> int:
+        calls["n"] += 1
+        if calls["n"] > 2:
+            raise ValueError("boom")
+        return 100
+
+    view = LiveView(FakeStream(), clock=Clock(), sleep=lambda _d: time.sleep(0.01), columns=columns)
+    view.connector_started("demo-build", None)
+    deadline = time.monotonic() + 3
+    while view._block is not None and view._block.error is None and time.monotonic() < deadline:
+        time.sleep(0.01)
+    view.connector_done("demo-build", ok())
+    view.chain_finished(True)
+    view.close()
+    assert "demo-build: ok" in capsys.readouterr().out
+
+
+# ---------- the view is chosen once ----------
+
+
+def test_choose_returns_a_live_view_only_for_a_terminal_that_allows_it() -> None:
+    tty = FakeStream()
+    env = {"TERM": "xterm-256color"}
+    assert isinstance(choose(stdout=tty, stderr=tty, env=env), LiveView)
+    assert isinstance(choose(stdout=tty, stderr=tty, env={**env, "NO_COLOR": "1"}), PlainView)
+    assert isinstance(choose(stdout=tty, stderr=tty, env=env, dry_run=True), PlainView)
+    assert isinstance(choose(stdout=FakeStream(tty=False), stderr=tty, env=env), PlainView)
+    assert isinstance(choose(), PlainView)
+
+
+# ---------- pty: real runs ----------
+
+pty_run = pytest.importorskip("tests.pty_run")
+from tests.test_plain_golden import RC, Step, _hard_timeout, execute, install, run_env, work  # noqa: E402,F401  (fixtures and helpers)
+
+
+def last_escape(raw: str) -> str:
+    return re.findall(r"\x1b\[[0-9;?]*[A-Za-z]", raw)[-1]
+
+
+def prepare(work: Path, chain: list[tuple[str, str]], flags: dict[str, dict[str, object]] | None = None) -> None:  # noqa: F811
+    install(chain, flags or {})
+    _, err, code = execute(Step(RC + ["--skip-connectors"]), work)  # the tag the connectors will run for
+    assert code == 0, err[-300:]
+
+
+def run_requests(work: Path) -> list[dict[str, Any]]:  # noqa: F811
+    log = work.parent / "calls.jsonl"
+    return [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()]
+
+
+def test_pty_smoke_live_block_progress_asked_clean_end_exit_0(work: Path) -> None:  # noqa: F811
+    prepare(work, [("demo-build", "progress"), ("demo-deploy", "echo")])
+    out, code = pty_run.run_pty(
+        [sys.executable, "-m", "release_cli.cli", "connectors", "run", "1.5.0-rc0", "--defaults"], cwd=work, env=_env(work), timeout=60
+    )
+    raw = out.decode("utf-8")
+    assert code == 0, raw[-400:]
+    screen = Screen(SGR.sub("", raw))
+    rows = screen.visible()
+    assert any(ln.startswith("✓ demo-build") and "deploying" in ln for ln in rows), rows
+    assert any(ln.startswith("✓ demo-deploy") for ln in rows)
+    asked = {r["connector"]: r.get("progress") for r in (c["request"] for c in run_requests(work) if c["action"] == "run")}
+    assert asked == {"demo-build": True, "demo-deploy": True}
+    assert last_escape(raw) == "\x1b[?25h"
+    assert screen.cursor_visible
+
+
+def test_pty_interrupt_ctrl_c_leaves_a_clean_line_and_the_plain_exit_code(work: Path) -> None:  # noqa: F811
+    prepare(work, [("demo-build", "echo"), ("demo-deploy", "slow-run")], {"demo-deploy": {"timeout_seconds": 60}})
+    argv = [sys.executable, "-m", "release_cli.cli", "connectors", "run", "1.5.0-rc0", "--defaults"]
+    out, code = pty_run.run_pty(argv, cwd=work, env=_env(work), timeout=60, sigint_after=(b"demo-deploy", 1.0))
+    raw = out.decode("utf-8")
+    plain, plain_code = pty_run.run_pty(argv, cwd=work, env={**_env(work), "NO_COLOR": "1"}, timeout=60, sigint_after=(b"running demo-deploy", 1.0))
+    assert code == plain_code == 130, (raw[-300:], plain.decode()[-300:])
+    screen = Screen(SGR.sub("", raw))
+    assert screen.cursor_visible and raw.rfind("\x1b[?25h") > raw.rfind("\x1b[?25l")
+    assert any(ln.startswith("! demo-deploy") for ln in screen.visible())
+    assert "interrupted" in screen.visible()[-1]
+
+
+def _env(root: Path) -> dict[str, str]:
+    return run_env(root, {})

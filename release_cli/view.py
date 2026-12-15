@@ -15,7 +15,7 @@ from contextlib import nullcontext
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, ContextManager, NoReturn, Protocol, TextIO
 
-from release_cli import ui
+from release_cli import live, ui
 
 if TYPE_CHECKING:
     from release_cli.connectors import Outcome
@@ -195,5 +195,11 @@ def choose(
     quiet: bool = False,
     dry_run: bool = False,
 ) -> View:
-    """The view for this run, called once. Always `PlainView` for now; the live gate will read these."""
+    """The view for this run, called once: `LiveView` when `live.live_allowed` says so, else `PlainView`."""
+    if stdout is not None and stderr is not None and live.live_allowed(
+        stdout=stdout, stderr=stderr, env=env if env is not None else {}, as_json=as_json, quiet=quiet, dry_run=dry_run
+    ):
+        from release_cli.live_view import LiveView  # imported here: live_view imports PlainView from this module
+
+        return LiveView(stdout)
     return PlainView()
