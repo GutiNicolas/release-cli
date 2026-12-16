@@ -416,6 +416,7 @@ def _release(ns: argparse.Namespace, view: View) -> None:
     # Past the atomic push: nothing below may reset, delete, or move a tag.
     if ns.skip_connectors:
         view.info("connectors skipped (--skip-connectors)")
+        view.chain_finished(True)  # no chain ran: a live view prints its closing here
         emit({**summary, "ok": True, "dry_run": False, "connectors": {}})
         return
     ok = _post_push(cwd, cfg, release_ver, summary["sha"], ns, view, dry_run=False)

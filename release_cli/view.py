@@ -15,7 +15,7 @@ from contextlib import nullcontext
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, ContextManager, NoReturn, Protocol, TextIO
 
-from release_cli import ui
+from release_cli import live, ui
 
 if TYPE_CHECKING:
     from release_cli.connectors import Outcome
@@ -23,7 +23,7 @@ if TYPE_CHECKING:
 
 @dataclass(frozen=True)
 class ReviewRow:
-    """One answer in the final's review. `caution` is set by the connector's question (not before T-03)."""
+    """One answer in the final's review. `caution` is True when the connector's question marks this answer risky."""
 
     id: str
     prompt: str
@@ -32,6 +32,9 @@ class ReviewRow:
 
 
 class View(Protocol):
+    # True when the view shows connector progress live: the `run` request then asks for `@@release` snapshots
+    live: bool
+
     # text with no event of its own (--quiet and --json apply as in ui.py)
     def info(self, msg: str) -> None: ...
     def alert(self, msg: str) -> None: ...
@@ -56,6 +59,7 @@ class View(Protocol):
     # chain
     def connector_started(self, name: str, resuming_job: str | None) -> None: ...
     def connector_line(self, name: str, line: str) -> None: ...
+    def connector_progress(self, name: str, snapshot: Mapping[str, Any]) -> None: ...
     def connector_done(self, name: str, outcome: Outcome) -> None: ...
     def connector_skipped(self, name: str, reason: str | None) -> None: ...
     def connector_failed(self, name: str, outcome: Outcome, *, tag: str, resume_command: str, dry_run: bool) -> None: ...
@@ -70,6 +74,8 @@ class View(Protocol):
 
 class PlainView:
     """Prints exactly what the CLI printed before the seam existed."""
+
+    live = False
 
     def info(self, msg: str) -> None:
         ui.info(msg)
@@ -142,6 +148,9 @@ class PlainView:
         sys.stderr.write(f"[{name}] {line}" if line.endswith("\n") else f"[{name}] {line}\n")
         sys.stderr.flush()
 
+    def connector_progress(self, name: str, snapshot: Mapping[str, Any]) -> None:
+        pass  # only asked for by a live view, so plain output never sees one
+
     def connector_done(self, name: str, outcome: Outcome) -> None:
         ui.info(f"{name}: ok")
 
@@ -186,5 +195,11 @@ def choose(
     quiet: bool = False,
     dry_run: bool = False,
 ) -> View:
-    """The view for this run, called once. Always `PlainView` for now; the live gate will read these."""
+    """The view for this run, called once: `LiveView` when `live.live_allowed` says so, else `PlainView`."""
+    if stdout is not None and stderr is not None and live.live_allowed(
+        stdout=stdout, stderr=stderr, env=env if env is not None else {}, as_json=as_json, quiet=quiet, dry_run=dry_run
+    ):
+        from release_cli.live_view import LiveView  # imported here: live_view imports PlainView from this module
+
+        return LiveView(stdout)
     return PlainView()

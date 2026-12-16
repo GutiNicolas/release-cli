@@ -21,8 +21,12 @@ def reply(obj, code=0):
     sys.exit(code)
 
 
-def echo():
-    reply({"protocol": 1, "ok": True, "result": {"answers": req.get("answers"), "prior": sorted(req["prior"]), "by": req["connector"]}})
+def echo(**extra):
+    reply({"protocol": 1, "ok": True, "result": {"answers": req.get("answers"), "prior": sorted(req["prior"]), "by": req["connector"]}, **extra})
+
+
+def progress(**snapshot):
+    print("@@release " + json.dumps(snapshot), file=sys.stderr, flush=True)
 
 
 SAFE = {"safe", "safe-fail", "safe-int"}
@@ -77,6 +81,15 @@ if action == "questions":
         reply({"protocol": 1, "applies": False, "reason": "no manifest found; not a demo service", "questions": []})
     if behavior == "ok":
         reply({"protocol": 1, "questions": [{"id": "go", "type": "bool", "prompt": "Go?", "default": True}]})
+    if behavior == "caution":
+        mode = {"id": "mode", "type": "choice", "prompt": "Deploy mode", "options": ["fast", "careful"], "default": "careful"}
+        target = {"id": "target", "type": "choice", "prompt": "Where to deploy", "options": ["staging", "live"], "default": "live", "caution": ["live"]}
+        reply({"protocol": 1, "questions": [mode, target]})
+    if behavior in ("garbage",):
+        target = {"id": "target", "type": "choice", "prompt": "Where to deploy", "options": ["staging", "live"], "default": "live"}
+        # `garbage`: every new field has the wrong shape; the question must still work
+        target["caution"] = {"live": True}
+        reply({"protocol": 1, "questions": [target, {"id": "skip_checks", "type": "bool", "prompt": "Skip the checks?", "default": False, "caution": [1, None]}]})
     reply({"protocol": 1, "questions": [], "timeout_seconds": 1 if behavior == "slow-run" else 60})
 
 if behavior in SAFE:
@@ -105,6 +118,36 @@ if behavior == "chatty":
     # a build that talks on stderr while it works, then succeeds
     for line in ("job 41: RUNNING", "job 41: stage Build", "warning: cache is cold"):
         print(line, file=sys.stderr, flush=True)
+    echo()
+if behavior == "progress":
+    # asks only: with "progress" in the request it sends snapshots and no job lines, as a connector should
+    if req.get("progress"):
+        progress(text="build #23", stages=[{"name": "Build", "status": "running"}, {"name": "Deploy", "status": "pending"}])
+        print("warning: cache is cold", file=sys.stderr, flush=True)
+        time.sleep(float(os.environ.get("FAKE_STEP", "0.05")))
+        progress(text="deploying", stages=[{"name": "Build", "status": "ok"}, {"name": "Deploy", "status": "running"}])
+    else:
+        print("job 23: RUNNING", file=sys.stderr, flush=True)
+    time.sleep(float(os.environ.get("FAKE_STEP", "0.05")))
+    echo(next=[{"text": "promote or cancel the deploy:", "command": "release connectors run " + req["tags"][0] + " --only demo-deploy"}])
+if behavior == "progress-fail":
+    if req.get("progress"):
+        progress(text="deploying", stages=[{"name": "Build", "status": "ok"}, {"name": "Deploy", "status": "failed"}])
+    print("deploy step exploded", file=sys.stderr, flush=True)
+    reply({"protocol": 1, "ok": False, "error": "deploy failed", "result": {"status": "FAILURE", "failed_stage": "Deploy", "log_file": "/tmp/demo-deploy.log"}})
+if behavior == "caution":
+    echo(next=[{"text": "promote or cancel the deploy:", "command": "release connectors run " + req["tags"][0] + " --only demo-deploy"}])
+if behavior == "skipped":
+    reply({"protocol": 1, "ok": True, "result": {"status": "SKIPPED", "reason": "nothing to publish"}})
+if behavior == "garbage":
+    # every new field malformed: ignored, and the connector still succeeds
+    print("@@release {not json", file=sys.stderr, flush=True)
+    print('@@release ["a list"]', file=sys.stderr, flush=True)
+    print('@@release {"text": 5, "stages": "no"}', file=sys.stderr, flush=True)
+    echo(next=[{"text": 5}, "x", {"command": "y"}, {"text": "ok one", "command": 7}])
+if behavior == "raw-release":
+    # a connector that prints the line whether or not it was asked
+    progress(text="build #23")
     echo()
 if behavior == "slow-run":
     try:
