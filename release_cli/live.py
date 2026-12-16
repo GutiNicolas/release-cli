@@ -112,6 +112,13 @@ class State:
         with self.lock:
             return self.rows.setdefault(name, Row(name))
 
+    def is_running(self, name: str) -> bool:
+        """Only a running connector's lines belong on a row: stderr while it was only being asked its questions, or
+        a pump thread that outlives its connector, must not create or change one."""
+        with self.lock:
+            row = self.rows.get(name)
+            return row is not None and row.status == "running"
+
     def start(self, name: str, now: float) -> None:
         with self.lock:
             row = self.row(name)

@@ -260,7 +260,7 @@ class LiveView:
     def connector_line(self, name: str, line: str) -> None:
         def go() -> None:
             text = live.clean(line)
-            if not text:
+            if not text or not self._state.is_running(name):
                 return
             if text.startswith("warning:"):
                 self._state.warn(name, text)
@@ -272,6 +272,8 @@ class LiveView:
 
     def connector_progress(self, name: str, snapshot: Mapping[str, Any]) -> None:
         def go() -> None:
+            if not self._state.is_running(name):
+                return
             text = snapshot.get("text")
             if isinstance(text, str) and live.clean(text):
                 self._state.set_detail(name, live.clean(text))  # the snapshot is the detail: latest thing said wins

@@ -488,3 +488,16 @@ def test_a_release_with_no_connectors_still_ends_with_the_released_closing(tmp_p
     assert commands.post_push(tmp_path, cfg, "1.5.0-rc0", "abc123", defaults=True, dry_run=False, view=view)
     assert any(ln.startswith("✓ 1.5.0-rc0 released") for ln in shown(out))
 
+
+
+def test_a_connector_that_only_spoke_during_questions_leaves_no_ghost_row() -> None:
+    view, out, _ = make()
+    view.connector_line("example-service", "checking auth\n")  # stderr while asking questions, before it ran
+    view.connector_skipped("example-service", "not applicable")
+    view.connector_started("demo-build", None)
+    view.connector_done("demo-build", ok())
+    finish(view)
+    lines = shown(out)
+    assert not any("checking auth" in ln or ln.startswith("·") for ln in lines)
+    assert lines[0].startswith("✓ demo-build")
+    assert lines[1:] == ["– skipped  example-service (not applicable)"]
