@@ -488,6 +488,7 @@ def post_push(
     conns = cx.resolve(cx.load_global(), cfg.connectors, warn=view.warn)
     if not conns:
         view.info("CONNECTORS: none")
+        view.chain_finished(True)  # a live view prints its closing here: no chain will run
         return True
     context = cx.build_context(cwd, gitops.remote_url(), cfg.tags, release_version, sha)
     conns = cx.rc_order(conns, context, log=view.info)

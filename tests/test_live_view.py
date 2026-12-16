@@ -468,3 +468,23 @@ def test_pty_final_with_caution_and_next_reviews_risky_first_confirms_with_y_and
     assert any(ln.startswith("✓ 1.5.0 released in ") for ln in lines)
     assert any(ln.startswith("  next  promote or cancel the deploy:") for ln in lines)
     assert lines[-1].strip().endswith("--only demo-deploy")
+
+
+# ---------- review findings ----------
+
+
+def test_a_release_with_no_connectors_still_ends_with_the_released_closing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from release_cli import commands
+    from release_cli.config import load
+    from tests.conftest import write_config
+
+    (tmp_path / "pom.xml").write_text((Path(__file__).parent / "fixtures" / "example-app.pom.xml").read_text(encoding="utf-8"), encoding="utf-8")
+    write_config(tmp_path)
+    monkeypatch.chdir(tmp_path)
+    cfg = load(tmp_path)
+    assert cfg is not None
+    view, out, _ = make()
+    view.released("example-service", "1.5.0-rc0", None)
+    assert commands.post_push(tmp_path, cfg, "1.5.0-rc0", "abc123", defaults=True, dry_run=False, view=view)
+    assert any(ln.startswith("✓ 1.5.0-rc0 released") for ln in shown(out))
+
