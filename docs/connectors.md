@@ -275,7 +275,7 @@ A connector is a `release.connectors` entry point pointing at a zero-arg callabl
 
 All four are optional and part of protocol 1: a connector that ignores them works as before, and release-cli ignores any of them that is malformed (it never fails a connector, and the exit code does not change).
 
-- **Progress.** When release-cli shows a live console (a terminal, not `--json`, `--quiet`, `--dry-run`, `CI` or `NO_COLOR`), the `run` request has `"progress": true`. It is absent otherwise, and never in `questions`. Only then, a stderr line that starts with `@@release ` and holds a JSON object is read as a snapshot of the whole job, replacing the previous one:
+- **Progress.** When release-cli shows a live console (stdout and stderr are terminals, stdout is UTF-8, `TERM` is not `dumb`, and not `--json`, `--quiet`, `--dry-run`, `CI` or `NO_COLOR`), the `run` request has `"progress": true`. It is absent otherwise, and never in `questions`. Only then, a stderr line that starts with `@@release ` and holds a JSON object is read as a snapshot of the whole job, replacing the previous one:
 
   ```
   @@release {"text": "build #23", "stages": [{"name": "Build", "status": "running"}, {"name": "Deploy", "status": "pending"}]}
