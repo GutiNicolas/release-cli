@@ -1,0 +1,1 @@
+{"tool": "maven", "artifact": "example-app", "version": "1.5.0-rc0", "next_snapshot": "1.5.0-rc0-SNAPSHOT", "tags": ["1.5.0-rc0", "example-app-1.5.0-rc0"], "sha": "<sha>", "ok": true, "dry_run": false, "connectors": {"demo-build": "ok", "demo-deploy": "ok"}}

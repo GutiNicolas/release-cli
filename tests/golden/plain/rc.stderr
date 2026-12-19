@@ -1,0 +1,6 @@
+[demo-build] job 41: RUNNING
+[demo-build] job 41: stage Build
+[demo-build] warning: cache is cold
+[demo-notify] job 41: RUNNING
+[demo-notify] job 41: stage Build
+[demo-notify] warning: cache is cold

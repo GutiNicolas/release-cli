@@ -1,0 +1,22 @@
+DRY-RUN STARTING RELEASE
+TOOL: maven
+CURRENT VERSION: 1.4.0-SNAPSHOT
+PROJECT ARTIFACT: example-app
+RELEASE VERSION: 1.5.0-rc0
+NEXT SNAPSHOT: 1.5.0-rc0-SNAPSHOT
+TAGS: 1.5.0-rc0, example-app-1.5.0-rc0
+HOOKS: none
+--- pom.xml (release) ---
+- 11: 	<version>1.4.0-SNAPSHOT</version>
++ 11: 	<version>1.5.0-rc0</version>
+- 16: 		<tag> example-app-1.2.0</tag>
++ 16: 		<tag>example-app-1.5.0-rc0</tag>
+CONNECTOR demo-build
+CONNECTOR demo-deploy
+  (dry-run: demo-deploy run not called)
+DRY-RUN DIR: <home>/tmp/release-dry-run/example-app/1.5.0-rc0
+running demo-build
+demo-build: ok
+no files written
+PREFLIGHT: ok (clean tree, tags free, up to date with origin)
+dry-run ok: example-app 1.5.0-rc0 (tags 1.5.0-rc0, example-app-1.5.0-rc0)

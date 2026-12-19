@@ -30,6 +30,7 @@ from release_cli.config import (
     set_connector_value,
 )
 from release_cli.tagformat import TagScheme, tag_of
+from release_cli.view import PlainView, ReviewRow, View
 
 PROTOCOL = 1
 QUESTIONS_TIMEOUT = 30.0
@@ -51,6 +52,8 @@ BUILTIN_CONFIG: dict[str, dict[str, Any]] = {"cursor-review": {"slack_cloud": Fa
 NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]*$")
 QUESTION_ID_RE = re.compile(r"^[A-Za-z0-9_]+$")
 STATUSES = ("ok", "failed", "interrupted")
+PROGRESS_PREFIX = "@@release "
+STAGE_STATUSES = ("pending", "running", "ok", "failed", "skipped")
 ENTRY_POINT_SHIM = (
     "import sys\n"
     "from importlib.metadata import entry_points\n"
@@ -210,6 +213,7 @@ class Question:
     hi: int | None = None
     labels: tuple[str, ...] = ()  # multi: display text per option, same order as `options`
     other: str | None = None  # multi: pattern extra values must match; None = no extras
+    caution: tuple[str, ...] = ()  # values the connector marks as risky; the live REVIEW highlights them
 
     def value_error(self, value: Any) -> str | None:
         """Why `value` is not a valid answer to this question, or None."""
@@ -264,6 +268,8 @@ class Outcome:
     error: str | None = None
     job_id: str | None = None
     ctrl_c: bool = False
+    # `next` from the run response: for the view's closing only. Never in `entry()`, so it is not saved or sent on.
+    next: list[dict[str, str]] = field(default_factory=list)
 
     def entry(self) -> dict[str, Any]:
         return {"status": self.status, "result": self.result, "error": self.error, "job_id": self.job_id}
@@ -377,7 +383,7 @@ def _parse_question(item: Any, idx: int, seen: set[str]) -> Question:
     default = item.get("default")
     if qtype == "multi" and default is None:
         default = []
-    q = Question(qid, qtype, prompt.strip(), default, options, required, persist, when, (), pattern, lo, hi, labels, other)
+    q = Question(qid, qtype, prompt.strip(), default, options, required, persist, when, (), pattern, lo, hi, labels, other, _parse_caution(item.get("caution"), qtype, options))
     if q.default is not None or qtype in ("bool", "choice"):
         if (err := q.value_error(q.default)) is not None:
             raise ProtocolError(f"{qid}: default: {err}")
@@ -396,6 +402,62 @@ def _parse_question(item: Any, idx: int, seen: set[str]) -> Question:
             raise ProtocolError(f"{where_rule}.default: {err}")
         rules.append((cond, rule["default"]))
     return replace(q, default_when=tuple(rules))
+
+
+def _parse_caution(raw: Any, qtype: str, options: tuple[str, ...]) -> tuple[str, ...]:
+    """`caution` is optional and advisory: anything that is not a list of strings is dropped, never an error."""
+    if not isinstance(raw, list) or not all(isinstance(v, str) for v in raw):
+        return ()
+    if qtype in ("choice", "multi"):
+        return tuple(v for v in raw if v in options)
+    return tuple(raw)
+
+
+def _parse_next(raw: Any) -> list[dict[str, str]]:
+    """`next` is optional and advisory: keep the well-formed `{text, command?}` items, drop the rest."""
+    if not isinstance(raw, list):
+        return []
+    items: list[dict[str, str]] = []
+    for item in raw:
+        if not isinstance(item, dict) or not isinstance(item.get("text"), str) or not item["text"].strip():
+            continue
+        entry = {"text": item["text"].strip()}
+        command = item.get("command")
+        if isinstance(command, str) and command.strip():
+            entry["command"] = command.strip()
+        items.append(entry)
+    return items
+
+
+def parse_progress(line: str) -> dict[str, Any] | None:
+    """A `@@release {json}` stderr line as a snapshot `{"text"?: str, "stages"?: [{name, status}]}`, or None.
+
+    None means "not a progress line": the caller treats it as an ordinary log line. Unknown keys are ignored
+    and a stage that is not `{name: str, status: known}` is dropped.
+    """
+    if not line.startswith(PROGRESS_PREFIX):
+        return None
+    try:
+        raw = json.loads(line[len(PROGRESS_PREFIX):])
+    except ValueError:
+        return None
+    if not isinstance(raw, dict):
+        return None
+    text, stages = raw.get("text"), raw.get("stages")
+    if "text" in raw and not isinstance(text, str):
+        return None
+    if "stages" in raw and not isinstance(stages, list):
+        return None
+    snapshot: dict[str, Any] = {}
+    if isinstance(text, str):
+        snapshot["text"] = text
+    if isinstance(stages, list):
+        snapshot["stages"] = [
+            {"name": st["name"], "status": st["status"]}
+            for st in stages
+            if isinstance(st, dict) and isinstance(st.get("name"), str) and st.get("status") in STAGE_STATUSES
+        ]
+    return snapshot
 
 
 def _parse_multi(item: dict[str, Any], qid: str) -> tuple[tuple[str, ...], tuple[str, ...], str | None]:
@@ -454,7 +516,7 @@ def parse_run(resp: Any) -> Outcome:
         raise ProtocolError("error must be a string")
     if job_id is not None and not isinstance(job_id, str):
         raise ProtocolError("job_id must be a string")
-    return Outcome(status=status, result=result, error=error, job_id=job_id)
+    return Outcome(status=status, result=result, error=error, job_id=job_id, next=_parse_next(resp.get("next")))
 
 
 @dataclass
@@ -481,7 +543,10 @@ def _stop(proc: subprocess.Popen[str], grace: float) -> None:
         proc.wait()
 
 
-def call(conn: Connector, action: str, request: dict[str, Any], *, timeout: float, grace: float, cwd: str | None = None) -> Call:
+def call(
+    conn: Connector, action: str, request: dict[str, Any], *, timeout: float, grace: float, cwd: str | None = None, view: View | None = None
+) -> Call:
+    view = view or PlainView()
     try:
         proc = subprocess.Popen(
             [*conn.command, action],
@@ -496,12 +561,16 @@ def call(conn: Connector, action: str, request: dict[str, Any], *, timeout: floa
         raise ConnectorError(f"cannot start {conn.command[0]}: {exc.strerror or exc}") from exc
     out: list[str] = []
     tail: deque[str] = deque(maxlen=STDERR_TAIL)
+    want_progress = request.get("progress") is True
 
     def pump_err() -> None:
         assert proc.stderr is not None
         for line in proc.stderr:
-            sys.stderr.write(f"[{conn.name}] {line}" if line.endswith("\n") else f"[{conn.name}] {line}\n")
-            sys.stderr.flush()
+            snapshot = parse_progress(line) if want_progress else None
+            if snapshot is not None:
+                view.connector_progress(conn.name, snapshot)  # not a log line: keeps the tail free of JSON
+                continue
+            view.connector_line(conn.name, line)
             tail.append(line.rstrip("\n"))
 
     readers = [
@@ -541,8 +610,8 @@ def _with_tail(msg: str, tail: list[str]) -> str:
     return msg if not tail else f"{msg}; stderr tail: {tail[-1]}"
 
 
-def ask_questions(conn: Connector, request: dict[str, Any]) -> Questions:
-    got = call(conn, "questions", request, timeout=QUESTIONS_TIMEOUT, grace=0, cwd=request.get("repo_root"))
+def ask_questions(conn: Connector, request: dict[str, Any], view: View | None = None) -> Questions:
+    got = call(conn, "questions", request, timeout=QUESTIONS_TIMEOUT, grace=0, cwd=request.get("repo_root"), view=view)
     if got.stopped == "ctrl-c":
         raise KeyboardInterrupt
     if got.stopped == "timeout":
@@ -555,9 +624,9 @@ def ask_questions(conn: Connector, request: dict[str, Any]) -> Questions:
         raise ConnectorError(_with_tail(f"invalid questions response: {exc}", got.stderr_tail)) from exc
 
 
-def run_connector(conn: Connector, request: dict[str, Any], timeout: float) -> Outcome:
+def run_connector(conn: Connector, request: dict[str, Any], timeout: float, view: View | None = None) -> Outcome:
     try:
-        got = call(conn, "run", request, timeout=timeout, grace=STOP_GRACE, cwd=request.get("repo_root"))
+        got = call(conn, "run", request, timeout=timeout, grace=STOP_GRACE, cwd=request.get("repo_root"), view=view)
     except ConnectorError as exc:
         return Outcome(status="failed", error=str(exc))
     parsed: Outcome | None = None
@@ -633,16 +702,17 @@ def _missing(conn: Connector, q: Question, why: str) -> MissingAnswer:
     return MissingAnswer(f"{why} for {conn.name}.{q.id}; run without --defaults to answer it")
 
 
-def _ask_one(conn: Connector, q: Question, default: Any, *, defaults: bool, ask: prompts.Ask) -> Any:
+def _ask_one(conn: Connector, q: Question, default: Any, *, defaults: bool, ask: prompts.Ask, view: View) -> Any:
     """The answer, or None when an optional text/int was left empty."""
     try:
-        return _ask_one_raw(conn, q, default, defaults=defaults, ask=ask)
+        with view.paused():
+            return _ask_one_raw(conn, q, default, defaults=defaults, ask=ask, view=view)
     except EOFError as exc:
         raise MissingAnswer(f"no answer for {conn.name}.{q.id} (stdin closed); run from a terminal or with --defaults") from exc
 
 
-def _ask_one_raw(conn: Connector, q: Question, default: Any, *, defaults: bool, ask: prompts.Ask) -> Any:
-    label = f"[{conn.name}] {q.prompt}"
+def _ask_one_raw(conn: Connector, q: Question, default: Any, *, defaults: bool, ask: prompts.Ask, view: View) -> Any:
+    label = view.question_label(conn.name, q.prompt)
     if q.type == "bool":
         return prompts.ask_bool(label, default, defaults=defaults, ask=ask)
     if q.type == "choice":
@@ -675,7 +745,9 @@ def collect_answers(
     defaults: bool,
     ask: prompts.Ask,
     persist: bool = True,
+    view: View | None = None,
 ) -> dict[str, Any]:
+    view = view or PlainView()
     answers: dict[str, Any] = {}
     for q in items:
         if not _matches(q.when, answers):
@@ -690,8 +762,8 @@ def collect_answers(
                 continue
             if defaults:
                 raise _missing(conn, q, f"stored value {stored!r} is invalid ({err})")
-            print(f"  stored {conn.name}.{q.id} = {stored!r} is invalid ({err}); asking again")
-        value = _ask_one(conn, q, q.default_for(answers), defaults=defaults, ask=ask)
+            view.stored_answer_invalid(conn.name, q.id, stored, err)
+        value = _ask_one(conn, q, q.default_for(answers), defaults=defaults, ask=ask, view=view)
         if value is None:
             continue
         if q.persist == "project" and persist:  # a dry run writes no config
@@ -844,7 +916,8 @@ def confirm_final(
     defaults: bool,
     dry_run: bool,
     ask: prompts.Ask,
-    log: Callable[[str], None],
+    view: View,
+    cautions: dict[str, dict[str, tuple[str, ...]]] | None = None,
 ) -> bool:
     """On a final, show every answer and run only on an explicit `y`: Enter says no.
 
@@ -854,15 +927,25 @@ def confirm_final(
     if context.get("mode") != "fv" or dry_run or defaults or not ready:
         return True
     version = context["release_version"]
-    log(f"REVIEW final {version}: nothing has run yet")
-    for name, (_request, answers, _timeout, _job) in ready.items():
-        log(f"  {name}")
-        for qid, value in answers.items():
-            log(f"    {labels.get(name, {}).get(qid, qid)}: {_shown(value)}")
-        if not answers:
-            log("    (no questions)")
+    cautions = cautions or {}
+
+    def risky(name: str, qid: str, value: Any) -> bool:
+        marked = cautions.get(name, {}).get(qid, ())
+        return any(v in marked for v in value) if isinstance(value, list) else isinstance(value, str) and value in marked
+
+    view.review(
+        version,
+        {
+            name: [
+                ReviewRow(qid, labels.get(name, {}).get(qid, qid), _shown(value), risky(name, qid, value))
+                for qid, value in answers.items()
+            ]
+            for name, (_request, answers, _timeout, _job) in ready.items()
+        },
+    )
     try:
-        return prompts.ask_bool(f"Run these connectors for final {version}?", False, ask=ask)
+        with view.paused():
+            return prompts.ask_bool(f"Run these connectors for final {version}?", False, ask=ask)
     except EOFError as exc:
         raise MissingAnswer(
             f"no confirmation for final {version} (stdin closed) and nothing ran; "
@@ -880,9 +963,8 @@ def run_chain(
     project: dict[str, Any],
     defaults: bool,
     dry_run: bool,
-    log: Callable[[str], None],
+    view: View | None = None,
     ask: prompts.Ask = input,
-    alert: Callable[[str], None] | None = None,
     report: dict[str, Any] | None = None,
 ) -> bool:
     """Ask every enabled connector, then run that chain. Returns False if any failed. Never touches git.
@@ -895,10 +977,11 @@ def run_chain(
     those safe connectors), so the caller can fail on one that did not finish ok.
     """
     tag = tag_of(context)
-    alert = alert or log  # failures and resume hints; the CLI keeps them visible under --quiet
+    view = view or PlainView()
     misordered = jira_after_deploy(conns) if context.get("mode") == "fv" else None
     if misordered:
-        alert(f"{misordered}; nothing ran. Put jira first in `order` (`release edit`), then: release connectors run {tag}")
+        view.alert(f"{misordered}; nothing ran. Put jira first in `order` (`release edit`), then: release connectors run {tag}")
+        view.chain_finished(False)
         return False
     saved: dict[str, Any] = state.setdefault("connectors", {})
     # name -> (request, answers, timeout, resume_job)
@@ -908,6 +991,7 @@ def run_chain(
     ask_further = True
     dry_safe: set[str] = set()
     labels: dict[str, dict[str, str]] = {}  # name -> question id -> prompt, for the final's review
+    cautions: dict[str, dict[str, tuple[str, ...]]] = {}  # name -> question id -> risky values
     out_dir: Path | None = None
 
     def record(conn: Connector, outcome: Outcome, resume_job: str | None, *, publish: bool = True) -> bool:
@@ -927,17 +1011,10 @@ def run_chain(
         if report is not None and conn.name in dry_safe:
             report.setdefault("connectors", {})[conn.name] = outcome.entry()
         if outcome.status == "ok":
-            log(f"{conn.name}: ok")
+            view.connector_done(conn.name, outcome)
             return False
         all_ok = False
-        alert(f"{conn.name}: {outcome.status}: {outcome.error or 'no reason given'}")
-        if outcome.job_id:
-            alert(f"  job_id: {outcome.job_id}")
-        if dry_run:
-            alert("  dry-run: nothing was tagged, pushed or published")
-        else:
-            alert(f"  the tag {tag} stays pushed. resume: {resume_hint(tag, conn.name)}")
-            alert(f"  details: release connectors status {tag} --json")
+        view.connector_failed(conn.name, outcome, tag=tag, resume_command=resume_hint(tag, conn.name), dry_run=dry_run)
         if outcome.ctrl_c:
             raise ChainInterrupted(conn.name)
         return outcome.status != "ok" and conn.break_on_error
@@ -948,6 +1025,7 @@ def run_chain(
         early.clear()
         dry_safe.clear()
         labels.clear()
+        cautions.clear()
         ask_further, all_ok = True, True
         for conn in conns:
             if not conn.enabled or not ask_further:
@@ -966,27 +1044,26 @@ def run_chain(
                 "out_dir": None,
                 "run_dir": None,
             }
-            log(f"CONNECTOR {conn.name}" + (f" (resuming job {resume_job})" if resume_job else ""))
+            view.questions_for(conn.name, resume_job)
             try:
-                qs = ask_questions(conn, {**request, "action": "questions"})
+                qs = ask_questions(conn, {**request, "action": "questions"}, view)
                 if qs.blocked and dry_run:
-                    log(f"  (dry-run: {conn.name} would be blocked: {qs.reason or 'prerequisite not met'})")
+                    view.info(f"  (dry-run: {conn.name} would be blocked: {qs.reason or 'prerequisite not met'})")
                     continue
                 if qs.blocked:
                     raise ConnectorError(f"blocked: {qs.reason or 'a prerequisite failed (the connector gave no reason)'}")
                 if not qs.applies:
-                    why = f": {qs.reason}" if qs.reason else " (the connector gave no reason)"
-                    log(f"skipping {conn.name}: does not apply to this project{why}")
+                    view.connector_skipped(conn.name, qs.reason)
                     continue
                 if dry_run and not qs.dry_run_safe:
                     for q in qs.items:
-                        log(f"  ? {describe(q)}")
-                    log(f"  (dry-run: {conn.name} run not called)")
+                        view.info(f"  ? {describe(q)}")
+                    view.info(f"  (dry-run: {conn.name} run not called)")
                     continue
                 if dry_run:
                     dry_safe.add(conn.name)
                 answers = collect_answers(
-                    conn, qs.items, cwd=cwd, project_values=project_values, defaults=defaults, ask=ask, persist=not dry_run
+                    conn, qs.items, cwd=cwd, project_values=project_values, defaults=defaults, ask=ask, persist=not dry_run, view=view
                 )
             except ConnectorError as exc:
                 outcome = Outcome(status="failed", error=str(exc))
@@ -994,17 +1071,18 @@ def run_chain(
                 if record(conn, outcome, resume_job, publish=False):
                     ask_further = False
                     if dry_run:
-                        log(f"  break_on_error: chain stopped after {conn.name}")
+                        view.chain_broken(conn.name, "break_on_error")
                 continue
             project[conn.name] = project_values  # answers saved for the project are not asked again on a re-ask
             timeout = conn.timeout_seconds or qs.timeout_seconds or DEFAULT_RUN_TIMEOUT
             request["config"] = {**conn.config, **project_values}
             labels[conn.name] = {q.id: q.prompt for q in qs.items}
+            cautions[conn.name] = {q.id: q.caution for q in qs.items if q.caution}
             ready[conn.name] = (request, answers, timeout, resume_job)
 
     ask_all()
-    while not confirm_final(context, ready, labels, defaults=defaults, dry_run=dry_run, ask=ask, log=log):
-        log("asking again (Ctrl-C stops; the tags stay pushed). Values saved for this project are not asked again; change them with `release edit`")
+    while not confirm_final(context, ready, labels, defaults=defaults, dry_run=dry_run, ask=ask, view=view, cautions=cautions):
+        view.info("asking again (Ctrl-C stops; the tags stay pushed). Values saved for this project are not asked again; change them with `release edit`")
         ask_all()
 
     if dry_run and ready:
@@ -1014,24 +1092,27 @@ def run_chain(
         out_dir.mkdir(parents=True)
         if report is not None:
             report["dir"] = str(out_dir)
-        log(f"DRY-RUN DIR: {out_dir}")
-    run_dir = _make_run_dir(context["repo"], tag, alert) if ready and not dry_run else None
+        view.info(f"DRY-RUN DIR: {out_dir}")
+    run_dir = _make_run_dir(context["repo"], tag, view.alert) if ready and not dry_run else None
 
     for conn in conns:
         if conn.name in early:
             prior[conn.name] = early[conn.name].entry()
             if conn.break_on_error:
-                log(f"  break_on_error: chain stopped after {conn.name}")
+                view.chain_broken(conn.name, "break_on_error")
                 break
             continue
         planned = ready.get(conn.name)
         if planned is None:
             continue
         request, answers, timeout, resume_job = planned
-        log(f"running {conn.name}" + (f" (resuming job {resume_job})" if resume_job else ""))
+        view.connector_started(conn.name, resume_job)
         run_request = {**request, "action": "run", "answers": answers, "out_dir": str(out_dir) if out_dir else None, "run_dir": run_dir}
-        outcome = run_connector(conn, run_request, timeout)
+        if view.live:
+            run_request["progress"] = True  # asked only by a live view; plain output and older connectors stay as they were
+        outcome = run_connector(conn, run_request, timeout, view)
         if record(conn, outcome, resume_job):
-            log(f"  break_on_error: chain stopped after {conn.name}")
+            view.chain_broken(conn.name, "break_on_error")
             break
+    view.chain_finished(all_ok)
     return all_ok
